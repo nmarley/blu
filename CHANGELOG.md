@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- S3 restores survive high-latency, bandwidth-constrained links. The
+  client now allows 15s to connect (SDK default 3.1s), 60s to read the
+  first response byte, and 30s before stalled-stream protection cancels
+  a body. Blob prefetch and cold classification are capped at 8
+  concurrent requests, and each blob read retries up to three times with
+  1s and 2s backoff on S3 errors. Retries print their attempt number in
+  restore output
+
 ## [0.8.2] - 2026-07-25
 
 ### Fixed
