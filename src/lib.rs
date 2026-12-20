@@ -56,6 +56,8 @@ pub mod index_merge;
 pub mod io;
 /// key management (generation, loading, storage)
 pub mod keys;
+/// bounded retry with exponential backoff
+pub mod retry;
 /// search index for filenames
 pub mod search;
 /// `blu serve` local daemon (HTTP server, redb index store, index sync)
