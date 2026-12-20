@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use indicatif::{ProgressBar, ProgressStyle};
 use tokio::sync::{mpsc, Semaphore};
@@ -16,6 +16,7 @@ use crate::dek_provider::{decrypt_envelope, decrypt_envelope_segmented_prefix, D
 use crate::error::BluError;
 use crate::format::human_bytes;
 use crate::hash::{self, Hash, StreamingHash};
+use crate::retry::retry_with_backoff_if;
 use crate::storage::{self, RestoreTier};
 use crate::thaw::{
     self, blocked_restore_error, classify_blobs, default_poll_backoff, default_restore_options,
@@ -23,8 +24,22 @@ use crate::thaw::{
 };
 use crate::v3format;
 
-const COLD_CLASSIFY_CONCURRENCY: usize = 16;
+/// Concurrent HEAD requests used to classify blob availability before
+/// restore. Eight keeps the initial burst from stampeding TLS
+/// handshakes on a slow link.
+const COLD_CLASSIFY_CONCURRENCY: usize = 8;
 const COLD_THAW_CONCURRENCY: usize = 8;
+
+/// Concurrent blob downloads during prefetch. Matches the upload cap
+/// (`DEFAULT_MAX_INFLIGHT_UPLOADS`); peak download memory is about
+/// 8 x 64 MiB instead of 16 x 64 MiB.
+const PREFETCH_CONCURRENCY: usize = 8;
+
+/// Attempts per blob fetch, including the first.
+const PREFETCH_MAX_ATTEMPTS: usize = 3;
+
+/// Base delay for blob fetch backoff: 1s, then 2s.
+const PREFETCH_BACKOFF_BASE: Duration = Duration::from_secs(1);
 
 /// Progress event sent from prefetch workers to the progress consumer.
 enum PrefetchEvent {
@@ -33,6 +48,12 @@ enum PrefetchEvent {
         blob_hash: Hash,
         data: Vec<u8>,
         bytes: u64,
+    },
+    /// A blob fetch failed and will be retried.
+    Retrying {
+        blob_path: PathBuf,
+        attempt: usize,
+        max_attempts: usize,
     },
     /// A blob fetch or decrypt failed.
     Failed(String),
@@ -152,13 +173,8 @@ pub async fn restore(args: RestoreArgs) -> Result<(), BluError> {
     println!("Prefetching {} blob(s)...", total_blobs);
 
     // Prefetch all blobs concurrently
-    let blob_cache = prefetch_blobs(
-        needed_blob_paths,
-        &backend,
-        &keys,
-        16, // concurrency
-    )
-    .await?;
+    let blob_cache =
+        prefetch_blobs(needed_blob_paths, &backend, &keys, PREFETCH_CONCURRENCY).await?;
 
     // Parse destination directory
     let dest_dir = args.to.as_ref().map(PathBuf::from);
@@ -413,14 +429,33 @@ async fn prefetch_blobs(
                 tasks.spawn(async move {
                     let _permit = sem.acquire().await.expect("semaphore closed");
 
-                    let raw = be
-                        .read_data(&blob_path)
-                        .await
-                        .map_err(|e| format!("error reading blob {}: {}", blob_path.display(), e));
+                    // Hold the permit across attempts so retries keep
+                    // in-flight downloads bounded.
+                    let read = retry_with_backoff_if(
+                        || be.read_data(&blob_path),
+                        PREFETCH_MAX_ATTEMPTS,
+                        PREFETCH_BACKOFF_BASE,
+                        is_retryable_fetch_error,
+                        |attempt, max_attempts, _err| {
+                            let tx = tx.clone();
+                            let blob_path = blob_path.clone();
+                            async move {
+                                let _ = tx
+                                    .send(PrefetchEvent::Retrying {
+                                        blob_path,
+                                        attempt,
+                                        max_attempts,
+                                    })
+                                    .await;
+                            }
+                        },
+                    )
+                    .await;
 
-                    let raw = match raw {
+                    let raw = match read {
                         Ok(data) => data,
-                        Err(msg) => {
+                        Err(e) => {
+                            let msg = format!("error reading blob {}: {}", blob_path.display(), e);
                             let _ = tx.send(PrefetchEvent::Failed(msg)).await;
                             return;
                         }
@@ -478,6 +513,20 @@ async fn prefetch_blobs(
                 cache.insert(blob_hash, data);
                 pb.inc(1);
             }
+            PrefetchEvent::Retrying {
+                blob_path,
+                attempt,
+                max_attempts,
+            } => {
+                pb.suspend(|| {
+                    eprintln!(
+                        "  retrying {} (attempt {}/{})",
+                        blob_path.display(),
+                        attempt,
+                        max_attempts
+                    )
+                });
+            }
             PrefetchEvent::Failed(msg) => {
                 pb.suspend(|| eprintln!("  {}", msg));
                 failed += 1;
@@ -510,6 +559,12 @@ async fn prefetch_blobs(
     }
 
     Ok(cache)
+}
+
+/// Only transient S3 failures are worth another blob read. Archived
+/// objects, local IO errors, and decrypt failures will not heal.
+fn is_retryable_fetch_error(err: &BluError) -> bool {
+    matches!(err, BluError::S3Error(_))
 }
 
 /// Look up chunk data from the prefetched blob cache.
@@ -673,6 +728,27 @@ mod test {
             hash_err.to_string().contains("block hash mismatch"),
             "{hash_err}"
         );
+    }
+
+    #[test]
+    fn fetch_retry_predicate_allows_only_s3_errors() {
+        assert!(is_retryable_fetch_error(&BluError::S3Error(
+            "stalled stream".to_string()
+        )));
+        assert!(!is_retryable_fetch_error(&BluError::StorageError(
+            "missing blob".to_string()
+        )));
+        assert!(!is_retryable_fetch_error(&BluError::ObjectArchived {
+            path: PathBuf::from("blobs/6/example"),
+            storage_class: Some("INTELLIGENT_TIERING".to_string()),
+            access_tier: Some("ARCHIVE_ACCESS".to_string()),
+        }));
+        assert!(!is_retryable_fetch_error(&BluError::Io(
+            std::io::Error::other("disk read")
+        )));
+        assert!(!is_retryable_fetch_error(&BluError::DecryptionFailed(
+            "bad key".to_string()
+        )));
     }
 
     #[test]
