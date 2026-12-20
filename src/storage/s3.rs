@@ -1,5 +1,7 @@
 //! Amazon S3 storage backend implementation.
 
+use aws_config::stalled_stream_protection::StalledStreamProtectionConfig;
+use aws_config::timeout::TimeoutConfig;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
@@ -10,6 +12,25 @@ use aws_sdk_s3::types::{
     StorageClass, Tier,
 };
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Connect timeout for S3 requests.
+///
+/// The SDK default is 3.1s, which concurrent TLS handshakes can exceed
+/// on a high-latency link before the request is even sent.
+const S3_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Read timeout for S3 responses: the time allowed to read the first
+/// response byte after the request is sent. It is not a cap on the
+/// total transfer time.
+const S3_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Grace period before stalled-stream protection cancels a body that
+/// moves less than its 1 B/s threshold.
+///
+/// The SDK default is 5s, which is too tight when many streams share a
+/// slow pipe. Protection stays enabled in both directions.
+const S3_STALL_GRACE_PERIOD: Duration = Duration::from_secs(30);
 
 use super::{
     ItConfigSummary, ObjectAvailability, ObjectStat, RestoreOptions, RestoreTier, TAG_ROLE_BLOB,
@@ -43,6 +64,21 @@ impl std::fmt::Debug for AmazonS3 {
     }
 }
 
+/// Timeouts applied to every S3 request this backend makes.
+fn s3_timeout_config() -> TimeoutConfig {
+    TimeoutConfig::builder()
+        .connect_timeout(S3_CONNECT_TIMEOUT)
+        .read_timeout(S3_READ_TIMEOUT)
+        .build()
+}
+
+/// Stalled-stream protection settings for every S3 request.
+fn s3_stall_config() -> StalledStreamProtectionConfig {
+    StalledStreamProtectionConfig::enabled()
+        .grace_period(S3_STALL_GRACE_PERIOD)
+        .build()
+}
+
 impl AmazonS3 {
     /// Create a new Amazon S3 storage backend with the given bucket name,
     /// optional prefix, and optional region.
@@ -54,7 +90,9 @@ impl AmazonS3 {
         prefix: Option<P>,
         region: Option<&str>,
     ) -> Self {
-        let mut config_loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+        let mut config_loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .timeout_config(s3_timeout_config())
+            .stalled_stream_protection(s3_stall_config());
 
         if let Some(r) = region {
             config_loader = config_loader.region(aws_sdk_s3::config::Region::new(r.to_owned()));
@@ -606,6 +644,27 @@ mod test {
     fn role_tagging_query_blob_and_catalog() {
         assert_eq!(role_tagging_query(TAG_ROLE_BLOB), "blu-role=blob");
         assert_eq!(role_tagging_query(TAG_ROLE_CATALOG), "blu-role=catalog");
+    }
+
+    /// Connect timeout must clear the 3.1s SDK default that timed out
+    /// simultaneous TLS handshakes on a high-latency link.
+    #[test]
+    fn s3_timeout_config_sets_connect_and_read() {
+        let cfg = s3_timeout_config();
+        assert_eq!(cfg.connect_timeout(), Some(Duration::from_secs(15)));
+        assert_eq!(cfg.read_timeout(), Some(Duration::from_secs(60)));
+        assert_eq!(cfg.operation_timeout(), None);
+    }
+
+    /// Stalled-stream protection stays enabled with a grace period wide
+    /// enough for bandwidth-starved streams.
+    #[test]
+    fn s3_stall_config_keeps_protection_with_long_grace() {
+        let cfg = s3_stall_config();
+        assert!(cfg.is_enabled());
+        assert!(cfg.download_enabled());
+        assert!(cfg.upload_enabled());
+        assert_eq!(cfg.grace_period(), Duration::from_secs(30));
     }
 
     #[test]
