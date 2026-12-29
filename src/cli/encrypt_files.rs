@@ -77,9 +77,7 @@ pub async fn encrypt_files(args: EncryptFilesArgs) -> Result<(), BluError> {
 
             // add it to the blob buffer
             // info!("Adding chunk to blob buffer");
-            blob_buf
-                .add_chunk(&mut data.clone(), &mut blob_index)
-                .await?;
+            blob_buf.add_chunk(&data, &mut blob_index).await?;
             count_added += 1;
         }
     }

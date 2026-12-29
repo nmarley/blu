@@ -137,9 +137,7 @@ async fn run_backup(args: BackupArgs, progress: Arc<dyn BackupProgress>) -> Resu
             }
 
             let chunk_bytes = data.len() as u64;
-            blob_buf
-                .add_chunk(&mut data.clone(), &mut blob_index)
-                .await?;
+            blob_buf.add_chunk(&data, &mut blob_index).await?;
             progress.emit(BackupEvent::ChunkSealed { bytes: chunk_bytes });
             chunks_encrypted += 1;
         }

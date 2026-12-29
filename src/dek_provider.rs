@@ -14,7 +14,7 @@
 
 use crate::agent::AgentClient;
 use crate::error::{BluError, Result};
-use crate::keys::dek::{Dek, SegmentAad};
+use crate::keys::dek::{Dek, SegmentAad, TAG_SIZE};
 use crate::keys::kek::Kek;
 use crate::v2format::{self, FileType};
 use crate::v3format;
@@ -198,6 +198,11 @@ pub fn last_segment_for(compressed_end: u64, segment_size: u32) -> u32 {
 /// returns bare file bytes. Chunk-boundary bookkeeping
 /// (`compressed_end` per chunk) is the caller's concern, produced by
 /// [`crate::compression::compress_with_progress`].
+///
+/// The output is built in a single allocation: the header is written
+/// straight into it and each segment is encrypted in place, so neither
+/// a padded plaintext copy nor an intermediate ciphertext buffer is
+/// ever created.
 pub fn encrypt_envelope_segmented(
     compressed: &[u8],
     segment_size: usize,
@@ -209,42 +214,69 @@ pub fn encrypt_envelope_segmented(
         ));
     }
 
+    let segment_size_u32 = u32::try_from(segment_size).map_err(|_| {
+        BluError::EncryptionFailed(format!(
+            "segment_size {} does not fit the v3 header field",
+            segment_size
+        ))
+    })?;
+
     let (dek, wrapped_dek, kek_version) = keys.wrap_dek()?;
+
+    let wrapped_dek_len = wrapped_dek.len();
+    u32::try_from(wrapped_dek_len).map_err(|_| {
+        BluError::EncryptionFailed(format!(
+            "wrapped DEK length {} does not fit the v3 header field",
+            wrapped_dek_len
+        ))
+    })?;
 
     let plaintext_len = compressed.len();
     let segment_count = plaintext_len.div_ceil(segment_size).max(1);
-    let padded_len = segment_count * segment_size;
+    let segment_count_u32 = u32::try_from(segment_count).map_err(|_| {
+        BluError::EncryptionFailed(format!(
+            "segment count {} does not fit the v3 header field",
+            segment_count
+        ))
+    })?;
+
+    let per_segment = segment_size.checked_add(TAG_SIZE).ok_or_else(|| {
+        BluError::EncryptionFailed(format!("segment size {} overflows", segment_size))
+    })?;
+    let segments_len = segment_count.checked_mul(per_segment).ok_or_else(|| {
+        BluError::EncryptionFailed(format!(
+            "{} segments of {} bytes overflow the address space",
+            segment_count, per_segment
+        ))
+    })?;
+    let total_len = v3format::header_size_for(wrapped_dek_len)
+        .checked_add(segments_len)
+        .ok_or_else(|| {
+            BluError::EncryptionFailed(format!(
+                "v3 blob of {} segment bytes overflows the address space",
+                segments_len
+            ))
+        })?;
 
     let aad = SegmentAad {
-        segment_size: segment_size as u32,
-        segment_count: segment_count as u32,
+        segment_size: segment_size_u32,
+        segment_count: segment_count_u32,
         plaintext_len: plaintext_len as u64,
     };
 
-    // Zero-pad the final segment up to a full segment_size.
-    let mut padded = Vec::with_capacity(padded_len);
-    padded.extend_from_slice(compressed);
-    padded.resize(padded_len, 0);
-
-    let mut encrypted_segments = Vec::with_capacity(segment_count * (segment_size + 16));
-    for i in 0..segment_count {
-        let start = i * segment_size;
-        let end = start + segment_size;
-        let record = dek.encrypt_segment(i as u64, &aad, &padded[start..end])?;
-        encrypted_segments.extend_from_slice(&record);
-    }
-
-    let mut output = Vec::new();
-    v3format::write_v3(
+    let mut output = Vec::with_capacity(total_len);
+    v3format::write_header(
         &mut output,
         kek_version,
         &wrapped_dek,
-        segment_size as u32,
-        segment_count as u32,
+        segment_size_u32,
+        segment_count_u32,
         plaintext_len as u64,
-        &encrypted_segments,
     )
     .map_err(|e| BluError::EncryptionFailed(e.to_string()))?;
+
+    dek.encrypt_segments_into(compressed, &aad, &mut output)?;
+    debug_assert_eq!(output.len(), total_len);
 
     Ok(output)
 }
@@ -558,6 +590,137 @@ mod test {
         // Full read (up to the last segment) returns the whole input.
         let decoded = decrypt_envelope_segmented_prefix(&blob, last_seg, &keys).unwrap();
         assert_eq!(decoded, data);
+    }
+
+    /// Decrypt every segment of `blob` and return the reconstructed
+    /// compressed stream.
+    fn decrypt_all(keys: &DekProvider, blob: &[u8]) -> Vec<u8> {
+        let (header, payload_offset) = v3format::read_header(blob).unwrap();
+        let mut decoded = Vec::new();
+        decrypt_v3_segments_into(
+            &header,
+            0,
+            header.segment_count - 1,
+            &blob[payload_offset..],
+            keys,
+            |plain| {
+                decoded.extend_from_slice(plain);
+                Ok(())
+            },
+        )
+        .unwrap();
+        decoded
+    }
+
+    #[test]
+    fn segmented_blob_round_trips_edge_sizes() {
+        let kek = Kek::generate();
+        let keys = local_provider(&kek, 0);
+        let segment_size = 512usize;
+
+        // Empty input, an exact segment multiple, a partial single
+        // segment, and a multi-segment input with a partial tail.
+        let mut multi = vec![0x5Au8; segment_size * 2 + 7];
+        multi[segment_size + 3] ^= 0xFF;
+        let cases: [Vec<u8>; 4] = [
+            Vec::new(),
+            vec![0xA5u8; segment_size * 3],
+            vec![0x11u8; 10],
+            multi,
+        ];
+
+        for compressed in cases {
+            let blob = encrypt_envelope_segmented(&compressed, segment_size, &keys).unwrap();
+            assert!(v3format::is_v3(&blob));
+            assert_eq!(
+                blob.capacity(),
+                blob.len(),
+                "sealing a {} byte input must not reallocate",
+                compressed.len()
+            );
+
+            let (header, _) = v3format::read_header(&blob).unwrap();
+            assert_eq!(header.segment_size as usize, segment_size);
+            assert_eq!(header.plaintext_len, compressed.len() as u64);
+            assert_eq!(
+                header.segment_count as usize,
+                compressed.len().div_ceil(segment_size).max(1)
+            );
+            assert_eq!(header.total_size(), blob.len());
+
+            assert_eq!(
+                decrypt_all(&keys, &blob),
+                compressed,
+                "round-trip mismatch for a {} byte input",
+                compressed.len()
+            );
+        }
+    }
+
+    #[test]
+    fn segmented_blob_seals_in_one_allocation() {
+        let kek = Kek::generate();
+        let keys = local_provider(&kek, 0);
+
+        // 2 MiB across four 512 KiB segments (the production segment
+        // size) and 100 KiB across ten 10 KiB segments. Varied bytes, so
+        // the geometry is what the sizes imply.
+        let two_mib: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let hundred_kib: Vec<u8> = (0..100 * 1024).map(|i| (i % 241) as u8).collect();
+        let cases = [(two_mib, 512 * 1024usize), (hundred_kib, 10 * 1024usize)];
+
+        for (compressed, segment_size) in cases {
+            let (blob, stats) = crate::alloc_stats::count_allocations(|| {
+                encrypt_envelope_segmented(&compressed, segment_size, &keys)
+            });
+            let blob = blob.unwrap();
+
+            assert_eq!(
+                blob.capacity(),
+                blob.len(),
+                "sealing {} bytes must use exactly one allocation",
+                compressed.len()
+            );
+            // The old path allocated a padded plaintext copy (~the input
+            // size), a full ciphertext buffer, one Vec per segment
+            // record, and then copied all of it into the final blob.
+            // Staying within one blob's worth of bytes plus a small
+            // allowance for the wrapped DEK proves every one of those
+            // copies is gone.
+            assert!(
+                stats.bytes_allocated <= blob.len() + 4096,
+                "sealing {} bytes into {} bytes of ciphertext allocated {} bytes in {} calls",
+                compressed.len(),
+                blob.len(),
+                stats.bytes_allocated,
+                stats.alloc_count
+            );
+
+            let (header, _) = v3format::read_header(&blob).unwrap();
+            assert_eq!(header.segment_size as usize, segment_size);
+            assert_eq!(header.total_size(), blob.len());
+            assert_eq!(decrypt_all(&keys, &blob), compressed);
+
+            println!(
+                "sealed {} bytes in {} x {} segments: ciphertext={} bytes, allocs={}, \
+                 allocated={} bytes, headroom={}",
+                compressed.len(),
+                header.segment_count,
+                segment_size,
+                blob.len(),
+                stats.alloc_count,
+                stats.bytes_allocated,
+                blob.len() + 4096 - stats.bytes_allocated,
+            );
+        }
+    }
+
+    #[test]
+    fn segmented_zero_segment_size_errors() {
+        let kek = Kek::generate();
+        let keys = local_provider(&kek, 0);
+        let result = encrypt_envelope_segmented(b"data", 0, &keys);
+        assert!(result.is_err());
     }
 
     #[test]

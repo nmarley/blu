@@ -42,6 +42,16 @@ pub const FORMAT_VERSION_V3: u16 = 3;
 /// segmented format.
 const V3_HEADER_TAIL_SIZE: usize = 4 + 4 + 8; // segment_size + segment_count + plaintext_len
 
+/// The on-disk size of a full v3 header whose wrapped DEK is
+/// `wrapped_dek_len` bytes: magic (4) + format version (2) + KEK
+/// version (2) + wrapped DEK length (4) + wrapped DEK + the v3 tail.
+///
+/// Writers use this to size their output buffer exactly, so the header
+/// and segments land in one allocation with no growth.
+pub fn header_size_for(wrapped_dek_len: usize) -> usize {
+    4 + 2 + 2 + 4 + wrapped_dek_len + V3_HEADER_TAIL_SIZE
+}
+
 /// A parsed v3 blob header.
 #[derive(Debug, Clone)]
 pub struct V3Header {
@@ -63,13 +73,13 @@ impl V3Header {
     /// The on-disk size of the full v3 header (magic + version +
     /// kek_version + wrapped_dek_len + wrapped_dek + v3 tail fields).
     pub fn header_size(&self) -> usize {
-        4 + 2 + 2 + 4 + self.wrapped_dek.len() + V3_HEADER_TAIL_SIZE
+        header_size_for(self.wrapped_dek.len())
     }
 
     /// The on-disk size of a single segment (plaintext segment + tag).
     /// The nonce is not stored inline (it is counter-derived).
     pub fn on_disk_segment_size(&self) -> usize {
-        self.segment_size as usize + 16
+        self.segment_size as usize + crate::keys::dek::TAG_SIZE
     }
 
     /// The byte offset where segment 0 begins (i.e., the end of the
@@ -191,7 +201,13 @@ pub fn read_header(data: &[u8]) -> Result<(V3Header, usize)> {
 }
 
 /// Write a v3 header to a writer.
-fn write_header<W: Write>(
+///
+/// Exposed so a writer can emit the header straight into its final
+/// output buffer and then append segment records in place, instead of
+/// assembling the header and the segments separately and copying them
+/// together. Assemble the two halves with [`write_v3`] when the
+/// segments are already complete.
+pub fn write_header<W: Write>(
     writer: &mut W,
     kek_version: u16,
     wrapped_dek: &[u8],

@@ -165,18 +165,15 @@ impl BlobBuffer {
     /// Write a block of data to the blob buffer. If the buffer is full, it will be flushed to disk
     /// and a new one started.
     ///
+    /// The chunk is copied into the buffer, so the caller keeps ownership.
+    ///
     /// To be used with [`BlobBuffer::finalize`].
-    pub async fn add_chunk(
-        &mut self,
-        chunk: &mut [u8],
-        idx: &mut BlobIndex,
-    ) -> Result<(), BluError> {
+    pub async fn add_chunk(&mut self, chunk: &[u8], idx: &mut BlobIndex) -> Result<(), BluError> {
         // Surface completed (or failed) puts before doing more work.
         self.poll_completed()?;
 
         let chunk_hash = Hash::from(hash::multihash(chunk).to_bytes());
-        let mut chunk_copy = chunk.to_vec();
-        self.data.append(&mut chunk_copy);
+        self.data.extend_from_slice(chunk);
         let size = chunk.len();
         // remap the path after writing and then add to the blob_index
         self.positions.insert(
@@ -221,26 +218,39 @@ impl BlobBuffer {
     /// Compress, encrypt, derive the path, update the index, spawn
     /// the upload in the background, and reset the buffer.
     ///
+    /// The buffered plaintext is taken out of `self` first, so the
+    /// buffer is empty and reusable no matter how sealing ends, and each
+    /// large buffer is dropped as soon as the next stage no longer needs
+    /// it: the plaintext goes before the ciphertext exists, and the
+    /// compressed stream goes before the ciphertext is hashed and moved
+    /// into the upload task.
+    ///
     /// Returns the content-addressed path (known before the upload
     /// completes because it is derived from the hash of the encrypted
     /// blob data). Awaits in-flight puts when at the concurrency cap
     /// so ciphertext and connections cannot pile up without bound.
     async fn seal_and_upload(&mut self, idx: &mut BlobIndex) -> Result<PathBuf, BluError> {
+        let data = std::mem::take(&mut self.data);
+        let mut positions = std::mem::take(&mut self.positions);
+        self.offset = 0;
+
         // Order chunks by their decompressed offset so the compressed
         // regions line up with insertion order. region_endpoints are
         // cumulative decompressed offsets (each chunk's offset + size).
-        let mut ordered: Vec<Hash> = self.positions.keys().cloned().collect();
-        ordered.sort_by_key(|h| self.positions[h].position.offset);
+        let mut ordered: Vec<Hash> = positions.keys().cloned().collect();
+        ordered.sort_by_key(|h| positions[h].position.offset);
         let region_endpoints: Vec<usize> = ordered
             .iter()
             .map(|h| {
-                let pos = &self.positions[h].position;
+                let pos = &positions[h].position;
                 pos.offset + pos.size
             })
             .collect();
 
-        let (compressed, compressed_ends) = compress_with_progress(&self.data, &region_endpoints)?;
+        let (compressed, compressed_ends) = compress_with_progress(&data, &region_endpoints)?;
+        drop(data);
         let encrypted = encrypt_envelope_segmented(&compressed, DEFAULT_SEGMENT_SIZE, &self.keys)?;
+        drop(compressed);
 
         let blob_hash = Hash::from(hash::multihash(&encrypted).to_bytes());
         let path = storage::path_for(&blob_hash)?;
@@ -251,15 +261,14 @@ impl BlobBuffer {
         // each chunk's compressed-end offset so the v3 reader can
         // compute its segment prefix.
         for (i, chunk_hash) in ordered.iter().enumerate() {
-            let location = self
-                .positions
+            let location = positions
                 .get_mut(chunk_hash)
                 .expect("hash came from positions keys");
             location.path = path.clone();
             location.compressed_end = Some(compressed_ends[i]);
             idx.add_chunk_location(chunk_hash, location);
         }
-        self.reset();
+        drop(positions);
 
         self.emit(BlobBufferEvent::Sealed {
             short_id: short_id.clone(),
@@ -346,11 +355,6 @@ impl BlobBuffer {
     }
     fn is_empty(&self) -> bool {
         self.data.is_empty()
-    }
-    fn reset(&mut self) {
-        self.data = vec![];
-        self.offset = 0;
-        self.positions = HashMap::new();
     }
 }
 
@@ -1000,8 +1004,8 @@ pub async fn rewrite_blobs(
     // Write live chunks into fresh blobs.
     let mut blob_buf = BlobBuffer::new(backend, keys.clone());
     let chunks_moved = chunk_data.len();
-    for mut data in chunk_data {
-        blob_buf.add_chunk(&mut data, idx).await?;
+    for data in chunk_data {
+        blob_buf.add_chunk(&data, idx).await?;
     }
     blob_buf.finalize(idx).await?;
 
@@ -1254,7 +1258,7 @@ mod test {
 
     async fn test_blobbuf(backend: &BackendKind) -> (BlobBuffer, BlobIndex) {
         let keys = test_keys();
-        let mut vec: Vec<Vec<u8>> = vec![
+        let vec: Vec<Vec<u8>> = vec![
             vec![0x0b, 0x0a, 0x00],
             vec![0xde, 0xad, 0xbe, 0xef],
             vec![0xde, 0xad, 0xbe, 0xef, 0xbe, 0xef, 0x2e, 0xad],
@@ -1262,7 +1266,7 @@ mod test {
         let mut blob_index = BlobIndex::new();
         let mut blob_buf = BlobBuffer::new(backend, keys);
         // load w/some data
-        for v in vec.iter_mut() {
+        for v in &vec {
             blob_buf.add_chunk(v, &mut blob_index).await.unwrap();
         }
         (blob_buf, blob_index)
@@ -1280,7 +1284,7 @@ mod test {
     #[tokio::test]
     async fn capacity() {
         // NOTE: do not use `test_blobmgr()` here, as we are testing capacity
-        let mut vec: Vec<Vec<u8>> = vec![
+        let vec: Vec<Vec<u8>> = vec![
             vec![0x0b, 0x0a, 0x00],
             vec![0xde, 0xad, 0xbe, 0xef],
             vec![0xde, 0xad, 0xbe, 0xef, 0xbe, 0xef, 0x2e, 0xad],
@@ -1294,7 +1298,7 @@ mod test {
         let mut blob_index = BlobIndex::new();
         let mut blob_buf = BlobBuffer::with_capacity(&backend, keys, 3);
         // load w/some data
-        for v in vec.iter_mut() {
+        for v in &vec {
             blob_buf.add_chunk(v, &mut blob_index).await.unwrap();
         }
         assert_eq!(blob_index.count_blob_files(), 4);
@@ -1312,8 +1316,8 @@ mod test {
         let max = 1;
 
         for i in 0u8..12 {
-            let mut chunk = vec![i, i.wrapping_add(1)];
-            buf.add_chunk(&mut chunk, &mut idx).await.unwrap();
+            let chunk = vec![i, i.wrapping_add(1)];
+            buf.add_chunk(&chunk, &mut idx).await.unwrap();
             assert!(
                 buf.inflight_len() <= max,
                 "inflight {} exceeded max {}",
@@ -1336,13 +1340,13 @@ mod test {
         let (tx, mut rx) = mpsc::channel(16);
         buf.set_event_sender(tx);
 
-        let mut chunks = [
+        let chunks = [
             vec![0x01, 0x02],
             vec![0x03, 0x04],
             vec![0x05, 0x06],
             vec![0x07, 0x08],
         ];
-        for chunk in chunks.iter_mut() {
+        for chunk in &chunks {
             buf.add_chunk(chunk, &mut idx).await.unwrap();
         }
         buf.finalize(&mut idx).await.unwrap();
@@ -1385,12 +1389,12 @@ mod test {
         let (tx, mut rx) = mpsc::channel(16);
         buf.set_event_sender(tx);
 
-        let mut chunk = vec![0xaa, 0xbb, 0xcc];
+        let chunk = vec![0xaa, 0xbb, 0xcc];
         // First add may only seal; failure surfaces on poll/finalize.
-        let first = buf.add_chunk(&mut chunk, &mut idx).await;
+        let first = buf.add_chunk(&chunk, &mut idx).await;
         let second = if first.is_ok() {
-            let mut chunk2 = vec![0xdd, 0xee];
-            buf.add_chunk(&mut chunk2, &mut idx).await
+            let chunk2 = vec![0xdd, 0xee];
+            buf.add_chunk(&chunk2, &mut idx).await
         } else {
             first
         };
@@ -1571,12 +1575,12 @@ mod test {
         let mut idx = BlobIndex::new();
         let mut blob_buf = BlobBuffer::with_capacity(&backend, keys, 3);
 
-        let mut chunks: Vec<Vec<u8>> = vec![
+        let chunks: Vec<Vec<u8>> = vec![
             vec![0x0b, 0x0a, 0x00],
             vec![0xde, 0xad, 0xbe, 0xef],
             vec![0xde, 0xad, 0xbe, 0xef, 0xbe, 0xef, 0x2e, 0xad],
         ];
-        for v in chunks.iter_mut() {
+        for v in &chunks {
             blob_buf.add_chunk(v, &mut idx).await.unwrap();
         }
         blob_buf.finalize(&mut idx).await.unwrap();
@@ -1645,14 +1649,14 @@ mod test {
         let backend = BackendKind::Local(Local::new(&datadir));
         let keys = test_keys();
 
-        let mut vec: Vec<Vec<u8>> = vec![
+        let vec: Vec<Vec<u8>> = vec![
             vec![0x0b, 0x0a, 0x00],
             vec![0xde, 0xad, 0xbe, 0xef],
             vec![0xde, 0xad, 0xbe, 0xef, 0xbe, 0xef, 0x2e, 0xad],
         ];
         let mut idx = BlobIndex::new();
         let mut blob_buf = BlobBuffer::new(&backend, keys.clone());
-        for v in vec.iter_mut() {
+        for v in &vec {
             blob_buf.add_chunk(v, &mut idx).await.unwrap();
         }
         blob_buf.finalize(&mut idx).await.unwrap();
@@ -1740,14 +1744,14 @@ mod test {
         let chunk2_data: Vec<u8> = vec![0xde, 0xad, 0xbe, 0xef];
         let chunk3_data: Vec<u8> = vec![0xde, 0xad, 0xbe, 0xef, 0xbe, 0xef, 0x2e, 0xad];
 
-        let mut vec: Vec<Vec<u8>> = vec![
+        let vec: Vec<Vec<u8>> = vec![
             vec![0x0b, 0x0a, 0x00],
             chunk2_data.clone(),
             chunk3_data.clone(),
         ];
         let mut idx = BlobIndex::new();
         let mut blob_buf = BlobBuffer::new(&backend, keys.clone());
-        for v in vec.iter_mut() {
+        for v in &vec {
             blob_buf.add_chunk(v, &mut idx).await.unwrap();
         }
         blob_buf.finalize(&mut idx).await.unwrap();
@@ -1793,14 +1797,14 @@ mod test {
         // Six ~256 KiB incompressible chunks => ~1.5 MiB compressed,
         // spanning several 512 KiB segments in a single blob.
         let chunk_len = 256 * 1024;
-        let mut chunks: Vec<Vec<u8>> = (0..6)
+        let chunks: Vec<Vec<u8>> = (0..6)
             .map(|i| pseudo_random_bytes(0x9e37_79b9_7f4a_7c15 ^ i as u64, chunk_len))
             .collect();
 
         let mut idx = BlobIndex::new();
         let mut blob_buf = BlobBuffer::new(&backend, keys.clone());
         let mut hashes = Vec::new();
-        for c in chunks.iter_mut() {
+        for c in &chunks {
             let h = Hash::from(hash::multihash(c).to_bytes());
             hashes.push(h);
             blob_buf.add_chunk(c, &mut idx).await.unwrap();
@@ -1849,14 +1853,14 @@ mod test {
         let keys = test_keys();
 
         let chunk_len = 256 * 1024;
-        let mut chunks: Vec<Vec<u8>> = (0..6)
+        let chunks: Vec<Vec<u8>> = (0..6)
             .map(|i| pseudo_random_bytes(0x1234_5678 ^ i as u64, chunk_len))
             .collect();
 
         let mut idx = BlobIndex::new();
         let mut blob_buf = BlobBuffer::new(&backend, keys.clone());
         let mut hashes = Vec::new();
-        for c in chunks.iter_mut() {
+        for c in &chunks {
             hashes.push(Hash::from(hash::multihash(c).to_bytes()));
             blob_buf.add_chunk(c, &mut idx).await.unwrap();
         }
@@ -1943,14 +1947,14 @@ mod test {
         // Eight ~256 KiB incompressible chunks => a compressed stream
         // spanning several 512 KiB segments in a single blob.
         let chunk_len = 256 * 1024;
-        let mut chunks: Vec<Vec<u8>> = (0..8)
+        let chunks: Vec<Vec<u8>> = (0..8)
             .map(|i| pseudo_random_bytes(0xabcd_1234 ^ i as u64, chunk_len))
             .collect();
 
         let mut idx = BlobIndex::new();
         let mut blob_buf = BlobBuffer::new(&backend, keys.clone());
         let mut hashes = Vec::new();
-        for c in chunks.iter_mut() {
+        for c in &chunks {
             hashes.push(Hash::from(hash::multihash(c).to_bytes()));
             blob_buf.add_chunk(c, &mut idx).await.unwrap();
         }
@@ -2063,13 +2067,13 @@ mod test {
         // simulate a path that is already gone.
         let mut idx = BlobIndex::new();
         let mut blob_buf = BlobBuffer::with_capacity(&backend, keys.clone(), 2);
-        let mut chunks: Vec<Vec<u8>> = vec![
+        let chunks: Vec<Vec<u8>> = vec![
             vec![0x11, 0x22],
             vec![0x33, 0x44],
             vec![0x55, 0x66],
             vec![0x77, 0x88],
         ];
-        for chunk in chunks.iter_mut() {
+        for chunk in &chunks {
             blob_buf.add_chunk(chunk, &mut idx).await.unwrap();
         }
         blob_buf.finalize(&mut idx).await.unwrap();
@@ -2482,9 +2486,9 @@ mod test {
         for i in 0..CHUNKS {
             // Each chunk is dropped after packing; the expected bytes are
             // regenerated from the seed during verification.
-            let mut chunk = pseudo_random_bytes(seed_for(i), CHUNK_LEN);
+            let chunk = pseudo_random_bytes(seed_for(i), CHUNK_LEN);
             hashes.push(Hash::from(hash::multihash(&chunk).to_bytes()));
-            buf.add_chunk(&mut chunk, &mut idx).await.unwrap();
+            buf.add_chunk(&chunk, &mut idx).await.unwrap();
         }
         buf.finalize(&mut idx).await.unwrap();
         drop(buf);

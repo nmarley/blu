@@ -95,8 +95,8 @@ async fn backup_tree(
                 continue;
             }
             let block_ref = plain.blocks_map_ref().get(&cm.hash).unwrap();
-            let mut data = plain.read_block_bytes(block_ref).unwrap();
-            blob_buf.add_chunk(&mut data, &mut blob).await.unwrap();
+            let data = plain.read_block_bytes(block_ref).unwrap();
+            blob_buf.add_chunk(&data, &mut blob).await.unwrap();
             chunks_encrypted += 1;
         }
     }

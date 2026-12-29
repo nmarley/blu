@@ -1143,10 +1143,7 @@ async fn put_object_inner_from_file(
 
         let chunk_hash = &chunkmetas.last().unwrap().hash;
         if state.redb.get_blob_location(chunk_hash)?.is_none() {
-            let mut chunk_data = chunk.to_vec();
-            blob_buf
-                .add_chunk(&mut chunk_data, &mut req_blob_index)
-                .await?;
+            blob_buf.add_chunk(chunk, &mut req_blob_index).await?;
         }
     }
     blob_buf.finalize(&mut req_blob_index).await?;
@@ -1941,9 +1938,8 @@ mod test {
                 hash: Hash::from(hash::multihash(&chunk).to_bytes()),
                 size: chunk.len(),
             });
-            let mut data = chunk.clone();
             let mut blob_buf = crate::blob::BlobBuffer::new(&backend, keys.clone());
-            blob_buf.add_chunk(&mut data, &mut blob_idx).await.unwrap();
+            blob_buf.add_chunk(&chunk, &mut blob_idx).await.unwrap();
             blob_buf.finalize(&mut blob_idx).await.unwrap();
             file_data.extend_from_slice(&chunk);
         }
@@ -2093,11 +2089,7 @@ mod test {
         // Write file_data as a single chunk through BlobBuffer.
         let mut blob_idx = BlobIndex::new();
         let mut blob_buf = crate::blob::BlobBuffer::new(&backend, keys.clone());
-        let mut chunk_data = file_data.to_vec();
-        blob_buf
-            .add_chunk(&mut chunk_data, &mut blob_idx)
-            .await
-            .unwrap();
+        blob_buf.add_chunk(file_data, &mut blob_idx).await.unwrap();
         blob_buf.finalize(&mut blob_idx).await.unwrap();
 
         // Build a PlainIndex with a FileRef pointing at the chunk.
@@ -2670,13 +2662,12 @@ mod test {
         let mut blob_buf = crate::blob::BlobBuffer::new(&backend, keys.clone());
         let mut chunkmetas = Vec::new();
         for c in &chunks {
-            let mut data = c.clone();
             let hash = Hash::from(crate::hash::multihash(c).to_bytes());
             chunkmetas.push(ChunkMeta {
                 hash,
                 size: c.len(),
             });
-            blob_buf.add_chunk(&mut data, &mut blob_idx).await.unwrap();
+            blob_buf.add_chunk(c, &mut blob_idx).await.unwrap();
         }
         blob_buf.finalize(&mut blob_idx).await.unwrap();
 
@@ -2938,11 +2929,7 @@ mod test {
         // Write file_data as a single chunk through BlobBuffer.
         let mut blob_idx = BlobIndex::new();
         let mut blob_buf = crate::blob::BlobBuffer::new(&backend, keys.clone());
-        let mut chunk_data = file_data.to_vec();
-        blob_buf
-            .add_chunk(&mut chunk_data, &mut blob_idx)
-            .await
-            .unwrap();
+        blob_buf.add_chunk(file_data, &mut blob_idx).await.unwrap();
         blob_buf.finalize(&mut blob_idx).await.unwrap();
 
         // Extract the blob path from the blob index.
@@ -3029,11 +3016,7 @@ mod test {
         // Write file_data as a single chunk through BlobBuffer.
         let mut blob_idx = BlobIndex::new();
         let mut blob_buf = crate::blob::BlobBuffer::new(&backend, keys.clone());
-        let mut chunk_data = file_data.to_vec();
-        blob_buf
-            .add_chunk(&mut chunk_data, &mut blob_idx)
-            .await
-            .unwrap();
+        blob_buf.add_chunk(file_data, &mut blob_idx).await.unwrap();
         blob_buf.finalize(&mut blob_idx).await.unwrap();
 
         let chunk_hash = crate::hash::multihash(file_data);
@@ -3617,11 +3600,7 @@ mod test {
         let file_data = b"flush me to disk and backend\n".to_vec();
         let mut blob_idx = BlobIndex::new();
         let mut blob_buf = crate::blob::BlobBuffer::new(&backend, keys.clone());
-        let mut chunk_data = file_data.clone();
-        blob_buf
-            .add_chunk(&mut chunk_data, &mut blob_idx)
-            .await
-            .unwrap();
+        blob_buf.add_chunk(&file_data, &mut blob_idx).await.unwrap();
         blob_buf.finalize(&mut blob_idx).await.unwrap();
 
         let chunk_hash = crate::hash::multihash(&file_data);
