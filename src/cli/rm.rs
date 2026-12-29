@@ -1,19 +1,23 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 
-use crate::blob::repack_blobs;
+use crate::blob::{delete_old_blobs, repack_blobs};
 use crate::cli::clapargs::RmArgs;
 use crate::cli::helpers::{load_config_and_keys, push_indexes_or_fail, LoadOptions};
 use crate::error::BluError;
 use crate::format::human_bytes;
 use crate::hash::Hash;
+use crate::storage::BackendKind;
 
 /// Tombstone catalog entries and cascade through the full data
 /// pipeline: plain index, blocks, blob index, tags, and backend
 /// storage.
 ///
-/// When all chunks in a blob file are removed, the blob is deleted
-/// from the configured storage backend. Partially-dead blobs (still
-/// containing live chunks) are left for defrag to repack later.
+/// Nothing is deleted from the storage backend until the updated
+/// indexes have been written locally and pushed. Then fully-dead blob
+/// files are removed, and partially-dead blobs (still containing live
+/// chunks) are either left for defrag or repacked in place with
+/// `--scrub`.
 pub async fn rm(args: RmArgs) -> Result<(), BluError> {
     if args.filter.is_none() && !args.all {
         return Err(BluError::Internal("must specify --filter or --all".into()));
@@ -108,9 +112,9 @@ pub async fn rm(args: RmArgs) -> Result<(), BluError> {
         tag_index.drop_all_tags(file_hash);
     }
 
-    // Delete fully-dead blobs from the storage backend
+    // Collect fully-dead blobs. Nothing is removed from the backend until
+    // the updated catalog is persisted locally and pushed.
     let dead_blob_paths = blob_index.drain_paths_to_delete();
-    let blobs_deleted = dead_blob_paths.len();
 
     // Initialize backend if we need to delete blobs or scrub
     let need_backend =
@@ -122,29 +126,9 @@ pub async fn rm(args: RmArgs) -> Result<(), BluError> {
         None
     };
 
-    if !dead_blob_paths.is_empty() {
-        let backend = backend.as_ref().expect("backend initialized above");
-        let mut delete_errors: Vec<String> = Vec::new();
-
-        for blob_path in &dead_blob_paths {
-            if let Err(e) = backend.delete(blob_path).await {
-                delete_errors.push(format!("{}: {}", blob_path.display(), e));
-            }
-        }
-
-        if !delete_errors.is_empty() {
-            eprintln!(
-                "Warning: failed to delete {} blob(s) from backend:",
-                delete_errors.len()
-            );
-            for msg in &delete_errors {
-                eprintln!("  {}", msg);
-            }
-        }
-    }
-
-    // Scrub: repack partially-dead blobs inline
-    let repack_stats = if args.scrub && !blob_index.paths_to_repack.is_empty() {
+    // Scrub: repack partially-dead blobs inline. The replaced blobs are
+    // returned, not deleted, so the catalog can be published first.
+    let repack_result = if args.scrub && !blob_index.paths_to_repack.is_empty() {
         let backend = backend.as_ref().expect("backend initialized above");
         Some(repack_blobs(&mut blob_index, backend, &keys).await?)
     } else {
@@ -171,6 +155,28 @@ pub async fn rm(args: RmArgs) -> Result<(), BluError> {
     // it by name.
     push_indexes_or_fail(&cfg, &keys, args.backend.as_deref(), backend.as_ref()).await?;
 
+    // Only now, with the catalog published, is it safe to delete blobs.
+    // A crash or failure past this point leaves harmless orphans instead
+    // of a catalog pointing at missing ciphertext.
+    let blobs_deleted = if dead_blob_paths.is_empty() {
+        0
+    } else {
+        let backend = backend.as_ref().expect("backend initialized above");
+        let mut paths: Vec<PathBuf> = dead_blob_paths.into_iter().collect();
+        paths.sort();
+        delete_blobs_and_warn(backend, &paths).await
+    };
+
+    // `paths_to_delete` holds fully-dead blobs while `paths_to_repack`
+    // holds partially-dead ones, so these two deletion sets are disjoint.
+    let scrub_blobs_deleted = match repack_result.as_ref() {
+        Some(result) => {
+            let backend = backend.as_ref().expect("backend initialized above");
+            delete_blobs_and_warn(backend, &result.old_blobs).await
+        }
+        None => 0,
+    };
+
     println!(
         "Deleted {} file(s), removed {} unreferenced blocks, \
          {} blob chunks removed, {} blob(s) deleted from backend",
@@ -180,15 +186,33 @@ pub async fn rm(args: RmArgs) -> Result<(), BluError> {
         blobs_deleted,
     );
 
-    if let Some(stats) = repack_stats {
+    if let Some(result) = repack_result {
         println!(
             "Scrub: repacked {} blob(s), moved {} chunks, \
              deleted {} old blob(s)",
-            stats.blobs_repacked, stats.chunks_moved, stats.old_blobs_deleted,
+            result.blobs_repacked, result.chunks_moved, scrub_blobs_deleted,
         );
     }
 
     Ok(())
+}
+
+/// Delete blob paths from `backend`, warning about any non-fatal
+/// failures.
+///
+/// Returns the number of blobs actually deleted.
+async fn delete_blobs_and_warn(backend: &BackendKind, paths: &[PathBuf]) -> usize {
+    let (deleted, errors) = delete_old_blobs(backend, paths).await;
+    if !errors.is_empty() {
+        eprintln!(
+            "Warning: failed to delete {} blob(s) from backend:",
+            errors.len()
+        );
+        for (path, error) in &errors {
+            eprintln!("  {}: {}", path.display(), error);
+        }
+    }
+    deleted
 }
 
 /// Collect file hashes from the plain index that match the given filter.

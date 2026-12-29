@@ -543,39 +543,43 @@ impl EncBlobReader {
     }
 }
 
-/// Statistics returned by [`repack_blobs`].
+/// Result of rewriting or repacking blobs before old blobs are deleted.
+///
+/// Callers must persist and push the updated `BlobIndex` before calling
+/// [`delete_old_blobs`] on `old_blobs`, so a crash or push failure can
+/// never remove a blob that the remote catalog still references.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepackStats {
+pub struct RepackResult {
     /// Number of old blobs that were repacked.
     pub blobs_repacked: usize,
     /// Number of live chunks moved into fresh blobs.
     pub chunks_moved: usize,
-    /// Number of old blob files deleted from the backend.
-    pub old_blobs_deleted: usize,
+    /// Replaced old blob paths ready to delete only after the updated
+    /// catalog is persisted locally and pushed to the backend.
+    pub old_blobs: Vec<PathBuf>,
 }
 
 /// Repack partially-dead blobs tracked by `BlobIndex::paths_to_repack`.
 ///
-/// For each candidate blob, the live chunks are read from the backend,
-/// written into a fresh `BlobBuffer` (re-compressed, re-encrypted with
-/// a new DEK), and the old blob is deleted. The `BlobIndex` is updated
-/// in place: map entries are overwritten with new locations and stale
-/// `path_index` entries are removed.
-///
-/// Returns statistics about the work performed.
+/// For each candidate blob, the live chunks are read from the backend and
+/// written into a fresh `BlobBuffer` (re-compressed, re-encrypted with a
+/// new DEK). The `BlobIndex` is updated in place: map entries are
+/// overwritten with new locations and stale `path_index` entries are
+/// removed. The replaced blob files are returned rather than deleted; see
+/// [`RepackResult`] for the required delete ordering.
 pub async fn repack_blobs(
     idx: &mut BlobIndex,
     backend: &BackendKind,
     keys: &DekProvider,
-) -> Result<RepackStats, BluError> {
+) -> Result<RepackResult, BluError> {
     let candidates = idx.drain_paths_to_repack();
     rewrite_blobs(idx, backend, keys, candidates).await
 }
 
 /// Rewrite a set of blobs by reading their live chunks and repacking
-/// them into fresh `BlobBuffer` output, then deleting the originals.
+/// them into fresh `BlobBuffer` output.
 ///
-/// This is the shared machinery behind both `repack_blobs` (which
+/// This is the shared machinery behind both [`repack_blobs`] (which
 /// passes partially-dead blobs) and `blu defrag-blobs --upgrade-format`
 /// (which passes v2 blobs to be re-emitted as v3). Because the writer
 /// always emits the current format (v3), rewriting is format-agnostic:
@@ -583,17 +587,21 @@ pub async fn repack_blobs(
 ///
 /// The `BlobIndex` is updated in place: map entries are overwritten
 /// with new locations and stale `path_index` entries are removed.
+///
+/// Nothing is deleted here. The returned [`RepackResult::old_blobs`] must
+/// only be passed to [`delete_old_blobs`] after the updated catalog has
+/// been persisted locally and pushed to the backend.
 pub async fn rewrite_blobs(
     idx: &mut BlobIndex,
     backend: &BackendKind,
     keys: &DekProvider,
     candidates: HashSet<PathBuf>,
-) -> Result<RepackStats, BluError> {
+) -> Result<RepackResult, BluError> {
     if candidates.is_empty() {
-        return Ok(RepackStats {
+        return Ok(RepackResult {
             blobs_repacked: 0,
             chunks_moved: 0,
-            old_blobs_deleted: 0,
+            old_blobs: Vec::new(),
         });
     }
 
@@ -633,18 +641,42 @@ pub async fn rewrite_blobs(
     }
     blob_buf.finalize(idx).await?;
 
-    // Delete old blob files from the backend.
-    let mut old_blobs_deleted = 0;
-    for blob_path in &candidates {
-        backend.delete(blob_path).await?;
-        old_blobs_deleted += 1;
-    }
+    // Schedule the replaced blob paths for deletion, filtered so a path
+    // that is once again live (defense in depth) is never removed.
+    let blobs_repacked = candidates.len();
+    let mut old_blobs: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|p| !idx.path_index.contains_key(p))
+        .collect();
+    old_blobs.sort();
 
-    Ok(RepackStats {
-        blobs_repacked: candidates.len(),
+    Ok(RepackResult {
+        blobs_repacked,
         chunks_moved,
-        old_blobs_deleted,
+        old_blobs,
     })
+}
+
+/// Delete replaced or dead blob paths from `backend`, returning the count
+/// of blobs deleted and a list of non-fatal `(PathBuf, String)` errors.
+///
+/// Call only after the updated catalog that no longer references these
+/// paths has been persisted locally and pushed to the backend. Any
+/// deletion error after catalog publish leaves harmless orphans rather
+/// than corrupting live data.
+pub async fn delete_old_blobs(
+    backend: &BackendKind,
+    paths: &[PathBuf],
+) -> (usize, Vec<(PathBuf, String)>) {
+    let mut deleted = 0;
+    let mut errors: Vec<(PathBuf, String)> = Vec::new();
+    for path in paths {
+        match backend.delete(path).await {
+            Ok(()) => deleted += 1,
+            Err(e) => errors.push((path.clone(), e.to_string())),
+        }
+    }
+    (deleted, errors)
 }
 
 /// BlobIndex maps the unencrypted chunk hashes to the encrypted blob files and positions within.
@@ -1277,13 +1309,14 @@ mod test {
         assert_eq!(idx.paths_to_repack.len(), 1);
 
         // Repack with the same keys used to encrypt
-        let stats = repack_blobs(&mut idx, &backend, &keys).await.unwrap();
-        assert_eq!(stats.blobs_repacked, 1);
-        assert_eq!(stats.chunks_moved, 2);
-        assert_eq!(stats.old_blobs_deleted, 1);
+        let result = repack_blobs(&mut idx, &backend, &keys).await.unwrap();
+        assert_eq!(result.blobs_repacked, 1);
+        assert_eq!(result.chunks_moved, 2);
+        assert_eq!(result.old_blobs, vec![original_blob_path.clone()]);
 
-        // Old blob file gone from backend
-        assert!(!backend.exists(&original_blob_path).await.unwrap());
+        // The replaced blob still exists: deletion belongs to the caller,
+        // and only after the catalog is persisted and pushed.
+        assert!(backend.exists(&original_blob_path).await.unwrap());
 
         // Surviving chunks still indexed and in a new blob
         assert_eq!(idx.count_chunks_indexed(), 2);
@@ -1291,7 +1324,8 @@ mod test {
         assert!(idx.has_chunk(&Hash::from(CHUNK3)));
         assert!(!idx.has_chunk(&Hash::from(CHUNK1)));
 
-        // New blob path differs from original
+        // New blob path differs from the original and is never scheduled
+        // for deletion.
         let new_blob_path = idx
             .get_block_location_ref(&Hash::from(CHUNK2))
             .unwrap()
@@ -1299,9 +1333,17 @@ mod test {
             .clone();
         assert_ne!(new_blob_path, original_blob_path);
         assert!(backend.exists(&new_blob_path).await.unwrap());
+        assert!(!result.old_blobs.contains(&new_blob_path));
 
         // paths_to_repack is empty after repack
         assert!(idx.paths_to_repack.is_empty());
+
+        // Only now may the caller delete the replaced blobs.
+        let (deleted, errors) = delete_old_blobs(&backend, &result.old_blobs).await;
+        assert_eq!(deleted, 1);
+        assert_eq!(errors, Vec::new());
+        assert!(!backend.exists(&original_blob_path).await.unwrap());
+        assert!(backend.exists(&new_blob_path).await.unwrap());
     }
 
     #[tokio::test]
@@ -1313,12 +1355,12 @@ mod test {
         // No deletes, so nothing to repack
         assert!(idx.paths_to_repack.is_empty());
 
-        let stats = repack_blobs(&mut idx, &backend, &test_keys())
+        let result = repack_blobs(&mut idx, &backend, &test_keys())
             .await
             .unwrap();
-        assert_eq!(stats.blobs_repacked, 0);
-        assert_eq!(stats.chunks_moved, 0);
-        assert_eq!(stats.old_blobs_deleted, 0);
+        assert_eq!(result.blobs_repacked, 0);
+        assert_eq!(result.chunks_moved, 0);
+        assert!(result.old_blobs.is_empty());
         assert_eq!(idx.count_chunks_indexed(), 3);
     }
 
@@ -1523,10 +1565,10 @@ mod test {
 
     #[tokio::test]
     async fn v3_front_chunk_fetches_fewer_bytes_than_whole_blob() {
-        // The concrete Stage 6 win: reading a front chunk of a
-        // multi-segment v3 blob fetches strictly fewer backend bytes
-        // than the whole blob. Instrument the Local backend's byte
-        // counter to measure it deterministically (no wall-clock).
+        // Reading a front chunk of a multi-segment v3 blob fetches
+        // strictly fewer backend bytes than the whole blob. Instrument
+        // the Local backend's byte counter to measure it
+        // deterministically (no wall-clock).
         let datadir = tempdir().unwrap();
         let local = Local::new(&datadir);
         let backend = BackendKind::Local(local.clone());
@@ -1608,17 +1650,22 @@ mod test {
         // Upgrade: feed the v2 blob path through the shared rewriter.
         let mut candidates = HashSet::new();
         candidates.insert(v2_path.clone());
-        let stats = rewrite_blobs(&mut idx, &backend, &keys, candidates)
+        let result = rewrite_blobs(&mut idx, &backend, &keys, candidates)
             .await
             .unwrap();
-        assert_eq!(stats.blobs_repacked, 1);
-        assert_eq!(stats.chunks_moved, 1);
-        assert_eq!(stats.old_blobs_deleted, 1);
+        assert_eq!(result.blobs_repacked, 1);
+        assert_eq!(result.chunks_moved, 1);
+        assert_eq!(result.old_blobs, vec![v2_path.clone()]);
 
-        // Old v2 blob gone; the chunk now lives in a fresh v3 blob.
-        assert!(!backend.exists(&v2_path).await.unwrap());
+        // The old v2 blob still exists: the caller deletes it only after
+        // the catalog is persisted and pushed.
+        assert!(backend.exists(&v2_path).await.unwrap());
+
+        // The chunk now lives in a fresh v3 blob that is never scheduled
+        // for deletion.
         let new_loc = idx.get_block_location_ref(&chunk_hash).unwrap();
         assert_ne!(new_loc.blob_path(), &v2_path);
+        assert!(!result.old_blobs.contains(new_loc.blob_path()));
         assert!(new_loc.compressed_end.is_some(), "upgraded chunk is v3");
 
         let new_raw = backend.read_data(new_loc.blob_path()).await.unwrap();
@@ -1631,5 +1678,62 @@ mod test {
         let reader = EncBlobReader::new(keys.clone(), backend.clone());
         let got = reader.get_bytes(&new_loc).await.unwrap();
         assert_eq!(got, payload);
+
+        // Only now may the caller delete the replaced v2 blob.
+        let (deleted, errors) = delete_old_blobs(&backend, &result.old_blobs).await;
+        assert_eq!(deleted, 1);
+        assert_eq!(errors, Vec::new());
+        assert!(!backend.exists(&v2_path).await.unwrap());
+        assert!(backend.exists(new_loc.blob_path()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn delete_old_blobs_reports_missing_path_without_stopping() {
+        let datadir = tempdir().unwrap();
+        let backend = BackendKind::Local(Local::new(&datadir));
+        let keys = test_keys();
+
+        // Two blobs: one stays, one is deleted behind our back to
+        // simulate a path that is already gone.
+        let mut idx = BlobIndex::new();
+        let mut blob_buf = BlobBuffer::with_capacity(&backend, keys.clone(), 2);
+        let mut chunks: Vec<Vec<u8>> = vec![
+            vec![0x11, 0x22],
+            vec![0x33, 0x44],
+            vec![0x55, 0x66],
+            vec![0x77, 0x88],
+        ];
+        for chunk in chunks.iter_mut() {
+            blob_buf.add_chunk(chunk, &mut idx).await.unwrap();
+        }
+        blob_buf.finalize(&mut idx).await.unwrap();
+
+        let mut paths: Vec<PathBuf> = idx.path_index.keys().cloned().collect();
+        paths.sort();
+        assert!(paths.len() >= 2, "test needs at least two blobs");
+
+        let existing = paths[0].clone();
+        let missing = paths[1].clone();
+        backend.delete(&missing).await.unwrap();
+        assert!(!backend.exists(&missing).await.unwrap());
+
+        let (deleted, errors) =
+            delete_old_blobs(&backend, &[existing.clone(), missing.clone()]).await;
+
+        // The missing path is reported, not fatal, and the existing path
+        // was still deleted.
+        assert_eq!(deleted, 1);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, missing);
+        assert!(!errors[0].1.is_empty());
+        assert!(!backend.exists(&existing).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn delete_old_blobs_on_empty_list_is_a_noop() {
+        let backend = temp_local_backend();
+        let (deleted, errors) = delete_old_blobs(&backend, &[]).await;
+        assert_eq!(deleted, 0);
+        assert!(errors.is_empty());
     }
 }
