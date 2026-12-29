@@ -56,6 +56,8 @@ pub mod index_merge;
 pub mod io;
 /// key management (generation, loading, storage)
 pub mod keys;
+/// bounded-memory streaming restore engine (plan, then fetch-write-verify)
+pub mod restore;
 /// bounded retry with exponential backoff
 pub mod retry;
 /// search index for filenames
