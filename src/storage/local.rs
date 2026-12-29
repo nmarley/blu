@@ -85,15 +85,13 @@ impl Local {
     /// `blobs/d/dd4/dd4ce/dd4ce38e...`), consistent with
     /// `AmazonS3::write_data`. Takes ownership of `data` to match the
     /// S3 path (move into the put body, no extra copy).
+    ///
+    /// The write is atomic: a crash or power loss either leaves the
+    /// previous blob (usually absent) or the complete new one.
     pub async fn write_data(&self, hash: &Hash, data: Vec<u8>) -> Result<PathBuf, BluError> {
         let hash_path = super::path_for(hash)?;
         let full_path = self.datadir.join(&hash_path);
-
-        let parent = full_path.parent().ok_or_else(|| {
-            BluError::Internal(format!("path has no parent: {}", full_path.display()))
-        })?;
-        tokio::fs::create_dir_all(parent).await?;
-        tokio::fs::write(&full_path, data).await?;
+        crate::io::atomic_write_async(full_path, data).await?;
         Ok(hash_path)
     }
 
@@ -117,12 +115,12 @@ impl Local {
     }
 
     /// Write data to a known path in the backend (not hash-derived).
+    ///
+    /// Parent directories are created when missing. The write is atomic,
+    /// so an interrupted write never leaves a truncated file at `path`.
     pub async fn write_to_path(&self, path: &Path, data: &[u8]) -> Result<(), BluError> {
         let full_path = self.datadir.join(path);
-        if let Some(parent) = full_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::write(&full_path, data).await?;
+        crate::io::atomic_write_async(full_path, data.to_vec()).await?;
         Ok(())
     }
 
@@ -137,7 +135,9 @@ impl Local {
     ///
     /// Walks only the `blobs/` subtree, so catalog material (`indexes/`,
     /// `keys/`) is never listed. Missing datadir or `blobs/` dir yields
-    /// an empty list (not an error).
+    /// an empty list (not an error). Dot-prefixed entries are skipped so
+    /// a `.blu-tmp-*` file left behind by a hard power-off is not
+    /// mistaken for a blob.
     pub async fn list_blob_paths(&self) -> Result<Vec<PathBuf>, BluError> {
         let datadir = self.datadir.clone();
         tokio::task::spawn_blocking(move || list_blob_paths_sync(&datadir))
@@ -204,6 +204,13 @@ fn list_blob_paths_sync(datadir: &Path) -> Result<Vec<PathBuf>, BluError> {
             let file_type = entry
                 .file_type()
                 .map_err(|e| BluError::Internal(format!("file_type {}: {}", path.display(), e)))?;
+
+            // Skip hidden entries (notably `.blu-tmp-*` atomic-write
+            // leftovers from a hard power-off); they are never blobs.
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+
             if file_type.is_dir() {
                 stack.push(path);
                 continue;
@@ -226,4 +233,78 @@ fn list_blob_paths_sync(datadir: &Path) -> Result<Vec<PathBuf>, BluError> {
     }
     out.sort();
     Ok(out)
+}
+
+#[cfg(test)]
+mod test {
+    use super::Local;
+    use crate::hash::{multihash, Hash};
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    /// Panic if any atomic-write temp file survived in `dir`.
+    fn assert_no_temp_files(dir: &Path) {
+        let leftovers: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".blu-tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left in {}: {:?}",
+            dir.display(),
+            leftovers
+        );
+    }
+
+    #[tokio::test]
+    async fn write_data_overwrites_existing_blob_cleanly() {
+        let dir = tempdir().unwrap();
+        let backend = Local::new(dir.path());
+        let hash = Hash::from(multihash(b"original").to_bytes());
+
+        let rel = backend
+            .write_data(&hash, b"original".to_vec())
+            .await
+            .unwrap();
+        backend
+            .write_data(&hash, b"replacement bytes".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(backend.read_data(&rel).await.unwrap(), b"replacement bytes");
+        assert_no_temp_files(dir.path().join(&rel).parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn write_to_path_overwrites_existing_file_cleanly() {
+        let dir = tempdir().unwrap();
+        let backend = Local::new(dir.path());
+        let rel = Path::new("indexes/index.dat");
+
+        backend.write_to_path(rel, b"stale").await.unwrap();
+        backend
+            .write_to_path(rel, b"fresh catalog bytes")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            backend.read_from_path(rel).await.unwrap(),
+            b"fresh catalog bytes"
+        );
+        assert_no_temp_files(&dir.path().join("indexes"));
+    }
+
+    #[tokio::test]
+    async fn list_blob_paths_skips_leftover_temp_files() {
+        let dir = tempdir().unwrap();
+        let backend = Local::new(dir.path());
+        let hash = Hash::from(multihash(b"blob").to_bytes());
+        let rel = backend.write_data(&hash, b"blob".to_vec()).await.unwrap();
+
+        let shard = dir.path().join(&rel).parent().unwrap().to_path_buf();
+        std::fs::write(shard.join(".blu-tmp-leftover"), b"partial").unwrap();
+
+        assert_eq!(backend.list_blob_paths().await.unwrap(), vec![rel]);
+    }
 }

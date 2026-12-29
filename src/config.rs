@@ -288,7 +288,7 @@ macro_rules! write_index {
             let mut buf = vec![];
             idx.write(&mut buf, keys)?;
             // write to file
-            std::fs::write(index_path, buf)?;
+            crate::io::atomic_write(&index_path, &buf)?;
             Ok(())
         }
     };
@@ -332,7 +332,7 @@ impl Config {
     pub fn save(&self) -> Result<(), BluError> {
         let config_path = self.bludir().join("config.toml");
         let toml_str = toml::to_string_pretty(self)?;
-        fs::write(config_path, toml_str)?;
+        crate::io::atomic_write(&config_path, toml_str.as_bytes())?;
         Ok(())
     }
 
@@ -738,10 +738,7 @@ impl Config {
         if let (Some(remote_idx), Some(ct)) = (parts.remote, parts.remote_bytes) {
             if parts.merged == remote_idx {
                 let path = self.idxdir().join(parts.filename);
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(path, ct)?;
+                crate::io::atomic_write(&path, ct)?;
                 return Ok(());
             }
         }
@@ -950,10 +947,7 @@ impl Config {
     ) -> Result<(), BluError> {
         if backend.exists(&remote_path).await? {
             let data = backend.read_from_path(&remote_path).await?;
-            if let Some(parent) = local_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&local_path, data)?;
+            crate::io::atomic_write_async(local_path, data).await?;
             info!("Pulled {:?}", remote_path);
         }
         Ok(())
@@ -978,10 +972,7 @@ impl Config {
         .map_err(|e| BluError::InvalidConfig(format!("remote kek.toml: {}", e)))?;
 
         let local_meta = self.bludir().join("keys/kek.toml");
-        if let Some(parent) = local_meta.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&local_meta, &meta_bytes)?;
+        crate::io::atomic_write_async(local_meta, meta_bytes).await?;
         info!("Pulled {:?}", remote_meta);
 
         for version in &metadata.versions {

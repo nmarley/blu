@@ -1,7 +1,7 @@
 //! Backend management subcommands.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cli::clapargs::{
     BackendAddArgs, BackendArgs, BackendCommand, BackendDiffArgs, BackendItPrintArgs,
@@ -397,6 +397,29 @@ fn blob_paths_for_tag(
     Ok(paths)
 }
 
+/// Verify that downloaded blob bytes match the path they came from.
+///
+/// Re-hashes `data`, derives the content-addressed path for that hash, and
+/// compares it with `expected_path`. A mismatch means the source blob is
+/// corrupt, truncated, or stored under the wrong name, so the caller must
+/// not write it to the destination. On success returns the hash to write
+/// the blob under.
+fn verify_mirrored_blob(expected_path: &Path, data: &[u8]) -> Result<crate::hash::Hash, String> {
+    let hash = crate::hash::Hash::from(crate::hash::multihash(data).to_bytes());
+    let actual_path = crate::storage::path_for(&hash)
+        .map_err(|e| format!("cannot derive path for {}: {}", expected_path.display(), e))?;
+
+    if actual_path != expected_path {
+        return Err(format!(
+            "downloaded blob for {} hashed to {}; refusing to mirror corrupt data",
+            expected_path.display(),
+            actual_path.display()
+        ));
+    }
+
+    Ok(hash)
+}
+
 /// Progress event sent from worker tasks to the progress consumer.
 enum MirrorEvent {
     /// Destination already had the blob.
@@ -549,12 +572,18 @@ async fn mirror(args: BackendMirrorArgs) -> Result<(), BluError> {
                 let bytes = data.len() as u64;
                 let _ = tx.send(MirrorEvent::ReadComplete(bytes)).await;
 
-                // Derive the content hash from the blob data itself
-                // rather than the path. The on-disk filename is a raw
-                // digest (multihash prefix stripped by path_for), so
-                // round-tripping it back through path_for would fail.
-                // Re-hashing also verifies data integrity.
-                let hash = crate::hash::Hash::from(crate::hash::multihash(&data).to_bytes());
+                // Derive the content hash from the blob data itself and
+                // verify it matches the source path before writing. The
+                // on-disk filename has the multihash prefix stripped, so
+                // the path cannot be trusted on its own; re-hashing both
+                // names the destination blob and rejects corrupt data.
+                let hash = match verify_mirrored_blob(&path, &data) {
+                    Ok(hash) => hash,
+                    Err(msg) => {
+                        let _ = tx.send(MirrorEvent::Failed(msg)).await;
+                        return;
+                    }
+                };
 
                 let result = dst
                     .write_data(&hash, data)
@@ -915,5 +944,34 @@ mod tests {
         let mut cfg = two_backend_config();
         let err = rename_in_config(&mut cfg, "cold", "cold").unwrap_err();
         assert!(err.to_string().contains("already named"));
+    }
+
+    #[test]
+    fn verify_mirrored_blob_accepts_matching_bytes() {
+        let data = b"blob contents".to_vec();
+        let hash = crate::hash::Hash::from(crate::hash::multihash(&data).to_bytes());
+        let path = crate::storage::path_for(&hash).unwrap();
+
+        let verified = verify_mirrored_blob(&path, &data).unwrap();
+
+        assert_eq!(verified, hash);
+    }
+
+    #[test]
+    fn verify_mirrored_blob_rejects_corrupt_bytes() {
+        let good = b"original blob contents".to_vec();
+        let good_hash = crate::hash::Hash::from(crate::hash::multihash(&good).to_bytes());
+        let expected_path = crate::storage::path_for(&good_hash).unwrap();
+
+        let truncated = &good[..good.len() / 2];
+        let err = verify_mirrored_blob(&expected_path, truncated).unwrap_err();
+
+        let actual_path = crate::storage::path_for(&crate::hash::Hash::from(
+            crate::hash::multihash(truncated).to_bytes(),
+        ))
+        .unwrap();
+        assert!(err.contains(&expected_path.display().to_string()));
+        assert!(err.contains(&actual_path.display().to_string()));
+        assert!(err.contains("refusing to mirror"));
     }
 }
