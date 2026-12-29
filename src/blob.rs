@@ -197,7 +197,7 @@ impl BlobBuffer {
             return Ok(());
         }
 
-        debug!("Added chunk to memory!");
+        trace!("Added chunk to memory!");
         Ok(())
     }
 

@@ -12,7 +12,7 @@ pub struct Args {
     #[arg(long, global = true)]
     pub no_passphrase: bool,
 
-    /// Increase log verbosity (-v info, -vv debug)
+    /// Increase log verbosity for blu (-v info, -vv debug, -vvv trace)
     #[arg(short = 'v', long, action = ArgAction::Count, global = true)]
     pub verbose: u8,
 
