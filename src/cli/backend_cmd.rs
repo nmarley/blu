@@ -8,6 +8,7 @@ use crate::cli::clapargs::{
     BackendListArgs, BackendMirrorArgs, BackendRemoveArgs, BackendRenameArgs,
     BackendSetDefaultArgs, IntelligentTieringCommand,
 };
+use crate::cli::helpers::init_backend;
 use crate::config;
 use crate::config::backend::BackendConfig;
 use crate::error::BluError;
@@ -149,35 +150,22 @@ fn add(args: BackendAddArgs) -> Result<(), BluError> {
 }
 
 /// Count how many of the given paths exist in a backend, concurrently.
+///
+/// Task fan-out is bounded by `concurrency`, so a large backend does not
+/// spawn one task per blob up front.
 async fn count_existing(
     backend: &crate::storage::BackendKind,
     paths: &[PathBuf],
     concurrency: usize,
 ) -> u64 {
-    use std::sync::Arc;
-
     use indicatif::{ProgressBar, ProgressStyle};
-    use tokio::sync::Semaphore;
     use tokio::task::JoinSet;
 
     let total = paths.len();
     if total == 0 {
         return 0;
     }
-
-    let semaphore = Arc::new(Semaphore::new(concurrency));
-    let mut tasks = JoinSet::new();
-
-    for path in paths {
-        let sem = Arc::clone(&semaphore);
-        let be = backend.clone();
-        let p = path.clone();
-
-        tasks.spawn(async move {
-            let _permit = sem.acquire().await.expect("semaphore closed");
-            matches!(be.exists(&p).await, Ok(true))
-        });
-    }
+    let concurrency = concurrency.max(1);
 
     let pb = ProgressBar::new(total as u64);
     pb.set_style(
@@ -186,16 +174,39 @@ async fn count_existing(
             .expect("valid progress bar template"),
     );
 
+    let mut tasks = JoinSet::new();
+    let mut pending = paths.iter();
+    for _ in 0..concurrency {
+        let Some(path) = pending.next() else {
+            break;
+        };
+        spawn_exists(&mut tasks, backend, path);
+    }
+
     let mut present = 0u64;
     while let Some(result) = tasks.join_next().await {
         if matches!(result, Ok(true)) {
             present += 1;
         }
         pb.inc(1);
+        if let Some(path) = pending.next() {
+            spawn_exists(&mut tasks, backend, path);
+        }
     }
 
     pb.finish_and_clear();
     present
+}
+
+/// Spawn one existence probe onto `tasks`.
+fn spawn_exists(
+    tasks: &mut tokio::task::JoinSet<bool>,
+    backend: &crate::storage::BackendKind,
+    path: &Path,
+) {
+    let backend = backend.clone();
+    let path = path.to_path_buf();
+    tasks.spawn(async move { matches!(backend.exists(&path).await, Ok(true)) });
 }
 
 /// List all configured backends.
@@ -242,8 +253,8 @@ async fn list(args: BackendListArgs) -> Result<(), BluError> {
         };
 
         let stats_str = if let Some(ref paths) = blob_paths {
-            let be = cfg.init_named_backend(name).await?;
-            let present = count_existing(&be, paths, 16).await;
+            let be = init_backend(&cfg, Some(name)).await?;
+            let present = count_existing(&be, paths, be.concurrency()).await;
             format!("  [{}/{} blobs]", present, paths.len())
         } else {
             String::new()
@@ -436,10 +447,8 @@ enum MirrorEvent {
 
 /// Mirror blobs from one backend to another.
 async fn mirror(args: BackendMirrorArgs) -> Result<(), BluError> {
-    use std::sync::Arc;
-
     use indicatif::{ProgressBar, ProgressStyle};
-    use tokio::sync::{mpsc, Semaphore};
+    use tokio::sync::mpsc;
 
     use crate::cli::helpers::{load_config_and_keys, LoadOptions};
 
@@ -463,8 +472,8 @@ async fn mirror(args: BackendMirrorArgs) -> Result<(), BluError> {
         ));
     }
 
-    let from_backend = cfg.init_named_backend(&args.from).await?;
-    let to_backend = cfg.init_named_backend(&args.to).await?;
+    let from_backend = init_backend(&cfg, Some(&args.from)).await?;
+    let to_backend = init_backend(&cfg, Some(&args.to)).await?;
 
     // The worker closure below takes ownership of `to_backend`; keep a
     // cheap clone (BackendKind is Arc-backed) to push indexes to the
@@ -512,99 +521,49 @@ async fn mirror(args: BackendMirrorArgs) -> Result<(), BluError> {
         total, args.from, args.to, tag_info, mode
     );
 
-    let semaphore = Arc::new(Semaphore::new(args.jobs as usize));
+    let concurrency = from_backend.concurrency().max(1);
     let dry_run = args.dry_run;
 
     // Channel for progress events from worker tasks
-    let (tx, mut rx) = mpsc::channel::<MirrorEvent>(args.jobs as usize * 4);
+    let (tx, mut rx) = mpsc::channel::<MirrorEvent>(concurrency * 4);
 
-    // Spawn all worker tasks
+    // Mirror with bounded fan-out: only `concurrency` tasks exist at once,
+    // and each backend request additionally draws on the shared transport
+    // permit pool.
     let workers = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
+        let mut pending = blob_paths.into_iter();
 
-        for path in blob_paths {
-            let sem = Arc::clone(&semaphore);
-            let src = from_backend.clone();
-            let dst = to_backend.clone();
-            let tx = tx.clone();
+        for _ in 0..concurrency {
+            let Some(path) = pending.next() else {
+                break;
+            };
+            spawn_mirror(
+                &mut tasks,
+                path,
+                from_backend.clone(),
+                to_backend.clone(),
+                tx.clone(),
+                dry_run,
+            );
+        }
 
-            tasks.spawn(async move {
-                let _permit = sem.acquire().await.expect("semaphore closed");
-
-                // Check if destination already has this blob.
-                // Format errors to String for progress channel display.
-                let exists = dst
-                    .exists(&path)
-                    .await
-                    .map_err(|e| format!("error checking {}: {}", path.display(), e));
-
-                match exists {
-                    Ok(true) => {
-                        let _ = tx.send(MirrorEvent::Skipped).await;
-                        return;
-                    }
-                    Ok(false) => {}
-                    Err(msg) => {
-                        let _ = tx.send(MirrorEvent::Failed(msg)).await;
-                        return;
-                    }
-                }
-
-                if dry_run {
-                    let _ = tx.send(MirrorEvent::WouldCopy).await;
-                    return;
-                }
-
-                // Read from source
-                let data = src
-                    .read_data(&path)
-                    .await
-                    .map_err(|e| format!("error reading {}: {}", path.display(), e));
-
-                let data = match data {
-                    Ok(data) => data,
-                    Err(msg) => {
-                        let _ = tx.send(MirrorEvent::Failed(msg)).await;
-                        return;
-                    }
-                };
-
-                let bytes = data.len() as u64;
-                let _ = tx.send(MirrorEvent::ReadComplete(bytes)).await;
-
-                // Derive the content hash from the blob data itself and
-                // verify it matches the source path before writing. The
-                // on-disk filename has the multihash prefix stripped, so
-                // the path cannot be trusted on its own; re-hashing both
-                // names the destination blob and rejects corrupt data.
-                let hash = match verify_mirrored_blob(&path, &data) {
-                    Ok(hash) => hash,
-                    Err(msg) => {
-                        let _ = tx.send(MirrorEvent::Failed(msg)).await;
-                        return;
-                    }
-                };
-
-                let result = dst
-                    .write_data(&hash, data)
-                    .await
-                    .map_err(|e| format!("error writing {}: {}", path.display(), e));
-
-                match result {
-                    Ok(_) => {
-                        let _ = tx.send(MirrorEvent::WriteComplete(bytes)).await;
-                    }
-                    Err(msg) => {
-                        let _ = tx.send(MirrorEvent::Failed(msg)).await;
-                    }
-                }
-            });
+        while tasks.join_next().await.is_some() {
+            if let Some(path) = pending.next() {
+                spawn_mirror(
+                    &mut tasks,
+                    path,
+                    from_backend.clone(),
+                    to_backend.clone(),
+                    tx.clone(),
+                    dry_run,
+                );
+            }
         }
 
         // Drop our copy of the sender; remaining copies are in tasks.
         // When all tasks finish, all senders drop and rx.recv() returns None.
         drop(tx);
-        while tasks.join_next().await.is_some() {}
     });
 
     // Progress bar consumer: drain channel events and update display
@@ -705,6 +664,101 @@ async fn mirror(args: BackendMirrorArgs) -> Result<(), BluError> {
     Ok(())
 }
 
+/// Spawn one blob mirror task onto `tasks`.
+fn spawn_mirror(
+    tasks: &mut tokio::task::JoinSet<()>,
+    path: PathBuf,
+    src: crate::storage::BackendKind,
+    dst: crate::storage::BackendKind,
+    tx: tokio::sync::mpsc::Sender<MirrorEvent>,
+    dry_run: bool,
+) {
+    tasks.spawn(async move {
+        mirror_one(path, src, dst, tx, dry_run).await;
+    });
+}
+
+/// Copy one blob from `src` to `dst`, reporting progress on `tx`.
+///
+/// Every failure becomes a `MirrorEvent::Failed` string so the progress
+/// channel never carries a non-`Send` error and one bad blob does not stop
+/// the run.
+async fn mirror_one(
+    path: PathBuf,
+    src: crate::storage::BackendKind,
+    dst: crate::storage::BackendKind,
+    tx: tokio::sync::mpsc::Sender<MirrorEvent>,
+    dry_run: bool,
+) {
+    // Check if destination already has this blob.
+    // Format errors to String for progress channel display.
+    let exists = dst
+        .exists(&path)
+        .await
+        .map_err(|e| format!("error checking {}: {}", path.display(), e));
+
+    match exists {
+        Ok(true) => {
+            let _ = tx.send(MirrorEvent::Skipped).await;
+            return;
+        }
+        Ok(false) => {}
+        Err(msg) => {
+            let _ = tx.send(MirrorEvent::Failed(msg)).await;
+            return;
+        }
+    }
+
+    if dry_run {
+        let _ = tx.send(MirrorEvent::WouldCopy).await;
+        return;
+    }
+
+    // Read from source
+    let data = src
+        .read_data(&path)
+        .await
+        .map_err(|e| format!("error reading {}: {}", path.display(), e));
+
+    let data = match data {
+        Ok(data) => data,
+        Err(msg) => {
+            let _ = tx.send(MirrorEvent::Failed(msg)).await;
+            return;
+        }
+    };
+
+    let bytes = data.len() as u64;
+    let _ = tx.send(MirrorEvent::ReadComplete(bytes)).await;
+
+    // Derive the content hash from the blob data itself and verify it
+    // matches the source path before writing. The on-disk filename has
+    // the multihash prefix stripped, so the path cannot be trusted on its
+    // own; re-hashing both names the destination blob and rejects corrupt
+    // data.
+    let hash = match verify_mirrored_blob(&path, &data) {
+        Ok(hash) => hash,
+        Err(msg) => {
+            let _ = tx.send(MirrorEvent::Failed(msg)).await;
+            return;
+        }
+    };
+
+    let result = dst
+        .write_data(&hash, data)
+        .await
+        .map_err(|e| format!("error writing {}: {}", path.display(), e));
+
+    match result {
+        Ok(_) => {
+            let _ = tx.send(MirrorEvent::WriteComplete(bytes)).await;
+        }
+        Err(msg) => {
+            let _ = tx.send(MirrorEvent::Failed(msg)).await;
+        }
+    }
+}
+
 /// Outcome of a single blob diff task.
 enum DiffResult {
     /// Blob exists in both backends.
@@ -721,10 +775,7 @@ enum DiffResult {
 
 /// Compare blob sets between two backends.
 async fn diff(args: BackendDiffArgs) -> Result<(), BluError> {
-    use std::sync::Arc;
-
     use indicatif::{ProgressBar, ProgressStyle};
-    use tokio::sync::Semaphore;
     use tokio::task::JoinSet;
 
     use crate::cli::helpers::{load_config_and_keys, LoadOptions};
@@ -744,8 +795,8 @@ async fn diff(args: BackendDiffArgs) -> Result<(), BluError> {
         )));
     }
 
-    let from_backend = cfg.init_named_backend(&args.from).await?;
-    let to_backend = cfg.init_named_backend(&args.to).await?;
+    let from_backend = init_backend(&cfg, Some(&args.from)).await?;
+    let to_backend = init_backend(&cfg, Some(&args.to)).await?;
 
     let blob_index = match cfg.load_blob_index(&keys) {
         Ok(idx) => idx,
@@ -775,52 +826,24 @@ async fn diff(args: BackendDiffArgs) -> Result<(), BluError> {
 
     let from_name = args.from.clone();
     let to_name = args.to.clone();
-    let semaphore = Arc::new(Semaphore::new(args.jobs as usize));
+    let concurrency = from_backend.concurrency().max(1);
     let mut tasks = JoinSet::new();
+    let mut pending = blob_paths.into_iter();
 
-    for path in blob_paths {
-        let sem = Arc::clone(&semaphore);
-        let src = from_backend.clone();
-        let dst = to_backend.clone();
-        let f_name = from_name.clone();
-        let t_name = to_name.clone();
-
-        tasks.spawn(async move {
-            let _permit = sem.acquire().await.expect("semaphore closed");
-
-            // Check both backends concurrently.
-            let (from_res, to_res) = tokio::join!(src.exists(&path), dst.exists(&path),);
-
-            let in_from = match from_res {
-                Ok(v) => v,
-                Err(e) => {
-                    return DiffResult::Error(format!(
-                        "error checking {} in \"{}\": {}",
-                        path.display(),
-                        f_name,
-                        e
-                    ));
-                }
-            };
-            let in_to = match to_res {
-                Ok(v) => v,
-                Err(e) => {
-                    return DiffResult::Error(format!(
-                        "error checking {} in \"{}\": {}",
-                        path.display(),
-                        t_name,
-                        e
-                    ));
-                }
-            };
-
-            match (in_from, in_to) {
-                (true, true) => DiffResult::Both,
-                (true, false) => DiffResult::FromOnly,
-                (false, true) => DiffResult::ToOnly,
-                (false, false) => DiffResult::Neither(path.display().to_string()),
-            }
-        });
+    // Bound the task fan-out; each probe also draws on the shared
+    // transport permit pool.
+    for _ in 0..concurrency {
+        let Some(path) = pending.next() else {
+            break;
+        };
+        spawn_diff(
+            &mut tasks,
+            path,
+            from_backend.clone(),
+            to_backend.clone(),
+            from_name.clone(),
+            to_name.clone(),
+        );
     }
 
     let pb = ProgressBar::new(total as u64);
@@ -836,6 +859,16 @@ async fn diff(args: BackendDiffArgs) -> Result<(), BluError> {
     let mut errors = 0u64;
 
     while let Some(result) = tasks.join_next().await {
+        if let Some(path) = pending.next() {
+            spawn_diff(
+                &mut tasks,
+                path,
+                from_backend.clone(),
+                to_backend.clone(),
+                from_name.clone(),
+                to_name.clone(),
+            );
+        }
         match result {
             Ok(DiffResult::Both) => both += 1,
             Ok(DiffResult::FromOnly) => from_only += 1,
@@ -868,6 +901,51 @@ async fn diff(args: BackendDiffArgs) -> Result<(), BluError> {
     }
 
     Ok(())
+}
+
+/// Spawn one blob comparison task onto `tasks`.
+fn spawn_diff(
+    tasks: &mut tokio::task::JoinSet<DiffResult>,
+    path: PathBuf,
+    src: crate::storage::BackendKind,
+    dst: crate::storage::BackendKind,
+    from_name: String,
+    to_name: String,
+) {
+    tasks.spawn(async move {
+        // Check both backends concurrently.
+        let (from_res, to_res) = tokio::join!(src.exists(&path), dst.exists(&path));
+
+        let in_from = match from_res {
+            Ok(v) => v,
+            Err(e) => {
+                return DiffResult::Error(format!(
+                    "error checking {} in \"{}\": {}",
+                    path.display(),
+                    from_name,
+                    e
+                ));
+            }
+        };
+        let in_to = match to_res {
+            Ok(v) => v,
+            Err(e) => {
+                return DiffResult::Error(format!(
+                    "error checking {} in \"{}\": {}",
+                    path.display(),
+                    to_name,
+                    e
+                ));
+            }
+        };
+
+        match (in_from, in_to) {
+            (true, true) => DiffResult::Both,
+            (true, false) => DiffResult::FromOnly,
+            (false, true) => DiffResult::ToOnly,
+            (false, false) => DiffResult::Neither(path.display().to_string()),
+        }
+    });
 }
 
 #[cfg(test)]

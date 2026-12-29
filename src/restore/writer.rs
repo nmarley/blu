@@ -65,7 +65,6 @@ pub async fn execute_restore(
     let env = ProducerEnv {
         backend: backend.clone(),
         keys: keys.clone(),
-        config,
         inflight_sem: Arc::new(Semaphore::new(inflight)),
         decrypt_sem: Arc::new(Semaphore::new(1)),
         cancel: Arc::new(AtomicBool::new(false)),

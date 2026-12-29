@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::blob::{delete_old_blobs, repack_blobs};
 use crate::cli::clapargs::RmArgs;
-use crate::cli::helpers::{load_config_and_keys, push_indexes_or_fail, LoadOptions};
+use crate::cli::helpers::{init_backend, load_config_and_keys, push_indexes_or_fail, LoadOptions};
 use crate::error::BluError;
 use crate::format::human_bytes;
 use crate::hash::Hash;
@@ -120,8 +120,7 @@ pub async fn rm(args: RmArgs) -> Result<(), BluError> {
     let need_backend =
         !dead_blob_paths.is_empty() || (args.scrub && !blob_index.paths_to_repack.is_empty());
     let backend = if need_backend {
-        let backend_name = args.backend.as_deref().unwrap_or(&cfg.default_backend);
-        Some(cfg.init_named_backend(backend_name).await?)
+        Some(init_backend(&cfg, args.backend.as_deref()).await?)
     } else {
         None
     };

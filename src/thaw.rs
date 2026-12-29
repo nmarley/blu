@@ -7,10 +7,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use glob::Pattern;
-use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::blob::BlobIndex;
 use crate::block::PlainIndex;
@@ -184,53 +183,67 @@ pub fn plan_blob_set(
     })
 }
 
+/// One blob's classification result, carried out of a spawned probe.
+enum ClassifyOutcome {
+    /// The probe succeeded.
+    Stat(PathBuf, ObjectStat),
+    /// The object does not exist on the backend.
+    Missing(PathBuf),
+    /// The probe failed for a reported reason.
+    Error(PathBuf, String),
+}
+
+/// Spawn one classification probe onto `tasks`.
+fn spawn_classify(tasks: &mut JoinSet<ClassifyOutcome>, backend: &BackendKind, path: &Path) {
+    let backend = backend.clone();
+    let path = path.to_path_buf();
+    tasks.spawn(async move {
+        match backend.stat_object(&path).await {
+            Ok(stat) => ClassifyOutcome::Stat(path, stat),
+            Err(BluError::StorageFileNotFound { .. }) => ClassifyOutcome::Missing(path),
+            Err(e) => ClassifyOutcome::Error(path, e.to_string()),
+        }
+    });
+}
+
 /// Classify blob paths by cold-storage availability via backend stat.
 ///
-/// Concurrent HeadObject probes; does not initiate restore.
+/// Concurrent HeadObject probes bounded by
+/// [`BackendKind::concurrency`], so a large selection never spawns an
+/// unbounded task set. Does not initiate restore.
 pub async fn classify_blobs(
     backend: &BackendKind,
     blob_paths: &[PathBuf],
-    concurrency: usize,
 ) -> Result<ColdPlan, BluError> {
     if blob_paths.is_empty() {
         return Ok(ColdPlan::default());
     }
 
-    let concurrency = concurrency.max(1);
-    let sem = Arc::new(Semaphore::new(concurrency));
-    let mut handles = Vec::with_capacity(blob_paths.len());
-
-    for path in blob_paths {
-        let backend = backend.clone();
-        let path = path.clone();
-        let sem = Arc::clone(&sem);
-        handles.push(tokio::spawn(async move {
-            let _permit = sem
-                .acquire()
-                .await
-                .map_err(|e| BluError::Internal(format!("semaphore closed: {e}")))?;
-            match backend.stat_object(&path).await {
-                Ok(stat) => Ok::<_, BluError>((path, Ok(stat))),
-                Err(BluError::StorageFileNotFound { .. }) => Ok((path, Err(None))),
-                Err(e) => Ok((path, Err(Some(e.to_string())))),
-            }
-        }));
+    let concurrency = backend.concurrency().max(1);
+    let mut tasks: JoinSet<ClassifyOutcome> = JoinSet::new();
+    let mut pending = blob_paths.iter();
+    for _ in 0..concurrency {
+        let Some(path) = pending.next() else {
+            break;
+        };
+        spawn_classify(&mut tasks, backend, path);
     }
 
     let mut plan = ColdPlan::default();
-    for handle in handles {
-        let (path, result) = handle
-            .await
-            .map_err(|e| BluError::Internal(format!("classify join: {e}")))??;
-        match result {
-            Ok(stat) => match &stat.availability {
+    while let Some(joined) = tasks.join_next().await {
+        let outcome = joined.map_err(|e| BluError::Internal(format!("classify join: {e}")))?;
+        match outcome {
+            ClassifyOutcome::Stat(path, stat) => match &stat.availability {
                 ObjectAvailability::Available => plan.available.push(path),
                 ObjectAvailability::Archived => plan.archived.push(ColdBlob { path, stat }),
                 ObjectAvailability::Restoring => plan.restoring.push(ColdBlob { path, stat }),
                 ObjectAvailability::Restored { .. } => plan.restored.push(ColdBlob { path, stat }),
             },
-            Err(None) => plan.missing.push(path),
-            Err(Some(msg)) => plan.errors.push((path, msg)),
+            ClassifyOutcome::Missing(path) => plan.missing.push(path),
+            ClassifyOutcome::Error(path, msg) => plan.errors.push((path, msg)),
+        }
+        if let Some(path) = pending.next() {
+            spawn_classify(&mut tasks, backend, path);
         }
     }
 
@@ -249,10 +262,9 @@ pub async fn plan_cold(
     blob_index: &BlobIndex,
     selection: &Selection,
     backend: &BackendKind,
-    concurrency: usize,
 ) -> Result<(BlobSet, ColdPlan), BluError> {
     let set = plan_blob_set(plain, blob_index, selection)?;
-    let cold = classify_blobs(backend, &set.blob_paths, concurrency).await?;
+    let cold = classify_blobs(backend, &set.blob_paths).await?;
     Ok((set, cold))
 }
 
@@ -299,7 +311,6 @@ pub async fn initiate_thaw(
     backend: &BackendKind,
     plan: &ColdPlan,
     opts: &RestoreOptions,
-    concurrency: usize,
 ) -> Result<ThawInitResult, BluError> {
     let mut result = ThawInitResult {
         already_restoring: plan.restoring.iter().map(|b| b.path.clone()).collect(),
@@ -311,43 +322,52 @@ pub async fn initiate_thaw(
         return Ok(result);
     }
 
-    let concurrency = concurrency.max(1);
-    let sem = Arc::new(Semaphore::new(concurrency));
-    let mut handles = Vec::with_capacity(plan.archived.len());
-
-    for cold in &plan.archived {
-        let backend = backend.clone();
-        let path = cold.path.clone();
-        // Hand the classification stat to restore_object so the thaw
-        // does not issue a second HEAD per blob.
-        let stat = cold.stat.clone();
-        let opts = *opts;
-        let sem = Arc::clone(&sem);
-        handles.push(tokio::spawn(async move {
-            let _permit = sem
-                .acquire()
-                .await
-                .map_err(|e| BluError::Internal(format!("semaphore closed: {e}")))?;
-            match backend.restore_object(&path, Some(&stat), &opts).await {
-                Ok(()) => Ok::<_, BluError>((path, None)),
-                Err(e) => Ok((path, Some(e.to_string()))),
-            }
-        }));
+    let concurrency = backend.concurrency().max(1);
+    let mut tasks: JoinSet<(PathBuf, Option<String>)> = JoinSet::new();
+    let mut pending = plan.archived.iter();
+    for _ in 0..concurrency {
+        let Some(cold) = pending.next() else {
+            break;
+        };
+        spawn_thaw(&mut tasks, backend, cold, opts);
     }
 
-    for handle in handles {
-        let (path, err) = handle
-            .await
-            .map_err(|e| BluError::Internal(format!("initiate_thaw join: {e}")))??;
+    while let Some(joined) = tasks.join_next().await {
+        let (path, err) =
+            joined.map_err(|e| BluError::Internal(format!("initiate_thaw join: {e}")))?;
         match err {
             None => result.initiated.push(path),
             Some(msg) => result.failed.push((path, msg)),
+        }
+        if let Some(cold) = pending.next() {
+            spawn_thaw(&mut tasks, backend, cold, opts);
         }
     }
 
     result.initiated.sort();
     result.failed.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(result)
+}
+
+/// Spawn one RestoreObject request onto `tasks`.
+fn spawn_thaw(
+    tasks: &mut JoinSet<(PathBuf, Option<String>)>,
+    backend: &BackendKind,
+    cold: &ColdBlob,
+    opts: &RestoreOptions,
+) {
+    let backend = backend.clone();
+    let path = cold.path.clone();
+    // Hand the classification stat to restore_object so the thaw does
+    // not issue a second HEAD per blob.
+    let stat = cold.stat.clone();
+    let opts = *opts;
+    tasks.spawn(async move {
+        match backend.restore_object(&path, Some(&stat), &opts).await {
+            Ok(()) => (path, None),
+            Err(e) => (path, Some(e.to_string())),
+        }
+    });
 }
 
 /// Consecutive polls containing stat errors before `wait_until_readable`
@@ -401,14 +421,13 @@ impl PollBackoff {
 pub async fn wait_until_readable(
     backend: &BackendKind,
     blob_paths: &[PathBuf],
-    concurrency: usize,
     mut backoff: PollBackoff,
     timeout: Option<std::time::Duration>,
 ) -> Result<ColdPlan, BluError> {
     let started = std::time::Instant::now();
     let mut error_polls = 0u32;
     loop {
-        let plan = classify_blobs(backend, blob_paths, concurrency).await?;
+        let plan = classify_blobs(backend, blob_paths).await?;
 
         if !plan.missing.is_empty() {
             return Err(BluError::StorageError(format!(
@@ -652,7 +671,7 @@ mod test {
             .await
             .unwrap();
 
-        let plan = classify_blobs(&backend, std::slice::from_ref(&path), 4)
+        let plan = classify_blobs(&backend, std::slice::from_ref(&path))
             .await
             .unwrap();
         assert_eq!(plan.available, vec![path]);
@@ -665,7 +684,7 @@ mod test {
         let datadir = tempdir().unwrap();
         let backend = BackendKind::Local(Local::new(datadir.path()));
         let path = blob_path_for("missing-blob");
-        let plan = classify_blobs(&backend, std::slice::from_ref(&path), 2)
+        let plan = classify_blobs(&backend, std::slice::from_ref(&path))
             .await
             .unwrap();
         assert_eq!(plan.missing, vec![path]);
@@ -698,8 +717,8 @@ mod test {
             .write_data(&hash_of("local-blob"), b"payload".to_vec())
             .await
             .unwrap();
-        let plan = classify_blobs(&backend, &[path], 2).await.unwrap();
-        let init = initiate_thaw(&backend, &plan, &RestoreOptions::default(), 2)
+        let plan = classify_blobs(&backend, &[path]).await.unwrap();
+        let init = initiate_thaw(&backend, &plan, &RestoreOptions::default())
             .await
             .unwrap();
         assert!(init.initiated.is_empty());
@@ -720,7 +739,6 @@ mod test {
         let plan = wait_until_readable(
             &backend,
             std::slice::from_ref(&path),
-            2,
             PollBackoff::new(
                 std::time::Duration::from_millis(10),
                 std::time::Duration::from_millis(40),
@@ -742,7 +760,6 @@ mod test {
         let err = wait_until_readable(
             &backend,
             std::slice::from_ref(&path),
-            2,
             PollBackoff::new(
                 std::time::Duration::from_millis(10),
                 std::time::Duration::from_millis(40),

@@ -12,32 +12,41 @@ use aws_sdk_s3::types::{
     StorageClass, Tier,
 };
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-/// Connect timeout for S3 requests.
-///
-/// The SDK default is 3.1s, which concurrent TLS handshakes can exceed
-/// on a high-latency link before the request is even sent.
-const S3_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Read timeout for S3 responses: the time allowed to read the first
-/// response byte after the request is sent. It is not a cap on the
-/// total transfer time.
-const S3_READ_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Grace period before stalled-stream protection cancels a body that
-/// moves less than its 1 B/s threshold.
-///
-/// The SDK default is 5s, which is too tight when many streams share a
-/// slow pipe. Protection stays enabled in both directions.
-const S3_STALL_GRACE_PERIOD: Duration = Duration::from_secs(30);
-
+use super::transport::{Transport, TransportConfig};
 use super::{
     ItConfigSummary, ObjectAvailability, ObjectStat, RestoreOptions, RestoreTier, TAG_ROLE_BLOB,
     TAG_ROLE_CATALOG, TAG_ROLE_KEY,
 };
 use crate::error::BluError;
 use crate::hash::Hash;
+
+#[cfg(test)]
+#[path = "s3_tests.rs"]
+mod s3_tests;
+
+/// Timeouts applied to every S3 request this backend makes.
+///
+/// The SDK defaults (a 3.1s connect timeout) are too tight for concurrent
+/// TLS handshakes on a high-latency link; the values come from the shared
+/// [`TransportConfig`] so an operator override reaches the SDK.
+fn s3_timeout_config(transport: &TransportConfig) -> TimeoutConfig {
+    TimeoutConfig::builder()
+        .connect_timeout(transport.connect_timeout)
+        .read_timeout(transport.read_timeout)
+        .build()
+}
+
+/// Stalled-stream protection settings for every S3 request.
+///
+/// Protection stays enabled in both directions; only the grace period is
+/// configurable, because the SDK default (5s) cancels a body that is
+/// starved whenever many streams share a slow pipe.
+fn s3_stall_config(transport: &TransportConfig) -> StalledStreamProtectionConfig {
+    StalledStreamProtectionConfig::enabled()
+        .grace_period(transport.stall_grace_period)
+        .build()
+}
 
 /// Amazon S3 storage backend.
 ///
@@ -47,12 +56,14 @@ use crate::hash::Hash;
 /// Blob puts use `INTELLIGENT_TIERING` and tag `blu-role=blob`. Catalog
 /// puts (`indexes/`, `keys/`) use `STANDARD` and tag `blu-role=catalog`.
 ///
-/// `Clone` is cheap: `aws_sdk_s3::Client` is `Arc`-backed internally.
+/// `Clone` is cheap: `aws_sdk_s3::Client` is `Arc`-backed internally and
+/// the [`Transport`] shares one permit pool across clones.
 #[derive(Clone)]
 pub struct AmazonS3 {
     bucket: String,
     prefix: PathBuf,
     client: aws_sdk_s3::Client,
+    transport: Transport,
 }
 
 impl std::fmt::Debug for AmazonS3 {
@@ -60,23 +71,9 @@ impl std::fmt::Debug for AmazonS3 {
         f.debug_struct("AmazonS3")
             .field("bucket", &self.bucket)
             .field("prefix", &self.prefix)
+            .field("concurrency", &self.transport.concurrency())
             .finish()
     }
-}
-
-/// Timeouts applied to every S3 request this backend makes.
-fn s3_timeout_config() -> TimeoutConfig {
-    TimeoutConfig::builder()
-        .connect_timeout(S3_CONNECT_TIMEOUT)
-        .read_timeout(S3_READ_TIMEOUT)
-        .build()
-}
-
-/// Stalled-stream protection settings for every S3 request.
-fn s3_stall_config() -> StalledStreamProtectionConfig {
-    StalledStreamProtectionConfig::enabled()
-        .grace_period(S3_STALL_GRACE_PERIOD)
-        .build()
 }
 
 impl AmazonS3 {
@@ -90,9 +87,19 @@ impl AmazonS3 {
         prefix: Option<P>,
         region: Option<&str>,
     ) -> Self {
+        Self::with_transport(bucket, prefix, region, TransportConfig::default()).await
+    }
+
+    /// Create a backend with an explicit transport policy.
+    pub async fn with_transport<P: AsRef<Path>>(
+        bucket: &str,
+        prefix: Option<P>,
+        region: Option<&str>,
+        transport_config: TransportConfig,
+    ) -> Self {
         let mut config_loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .timeout_config(s3_timeout_config())
-            .stalled_stream_protection(s3_stall_config());
+            .timeout_config(s3_timeout_config(&transport_config))
+            .stalled_stream_protection(s3_stall_config(&transport_config));
 
         if let Some(r) = region {
             config_loader = config_loader.region(aws_sdk_s3::config::Region::new(r.to_owned()));
@@ -112,7 +119,34 @@ impl AmazonS3 {
             bucket: bucket.to_owned(),
             prefix,
             client,
+            transport: Transport::new(transport_config),
         }
+    }
+
+    /// Build a backend around an already-configured client.
+    ///
+    /// Used by tests to point the backend at a local mock S3 server while
+    /// keeping every transport behavior (retries, concurrency budget,
+    /// metadata timeouts) under test.
+    #[cfg(test)]
+    pub(crate) fn from_client(
+        bucket: &str,
+        prefix: Option<PathBuf>,
+        client: aws_sdk_s3::Client,
+        transport: Transport,
+    ) -> Self {
+        Self {
+            bucket: bucket.to_owned(),
+            prefix: prefix.unwrap_or_default(),
+            client,
+            transport,
+        }
+    }
+
+    /// Transport policy (concurrency budget and retry settings) this
+    /// backend applies to every operation.
+    pub fn transport(&self) -> &Transport {
+        &self.transport
     }
 
     /// Convert a path to an S3 key string.
@@ -122,23 +156,27 @@ impl AmazonS3 {
 
     /// Read the data blob at the given path from S3.
     pub async fn read_data(&self, path: &Path) -> Result<Vec<u8>, BluError> {
-        let key = self.path_to_key(path);
-
-        let object = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .send()
+        self.transport
+            .execute_bulk(|| self.read_data_once(path))
             .await
-            .map_err(|e| map_get_error(path, e))?;
+    }
 
-        let body = object
-            .body
-            .collect()
+    /// Read the data blob at `path`, reporting each retry first.
+    pub async fn read_data_observed<H, HFut>(
+        &self,
+        path: &Path,
+        mut on_retry: H,
+    ) -> Result<Vec<u8>, BluError>
+    where
+        H: FnMut(usize, usize) -> HFut,
+        HFut: std::future::Future<Output = ()>,
+    {
+        self.transport
+            .execute_bulk_observed(
+                || self.read_data_once(path),
+                move |attempt, max_attempts, _err| on_retry(attempt, max_attempts),
+            )
             .await
-            .map_err(|e| BluError::S3Error(format_s3_error(&e)))?;
-        Ok(body.into_bytes().to_vec())
     }
 
     /// Read the byte range `[start, end)` (end exclusive) of the object
@@ -153,91 +191,83 @@ impl AmazonS3 {
         if end <= start {
             return Ok(Vec::new());
         }
-        let key = self.path_to_key(path);
-
-        let object = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .range(format!("bytes={}-{}", start, end - 1))
-            .send()
+        self.transport
+            .execute_bulk(|| self.read_range_once(path, start, end))
             .await
-            .map_err(|e| map_get_error(path, e))?;
+    }
 
-        let body = object
-            .body
-            .collect()
+    /// Read the byte range `[start, end)`, reporting each retry first.
+    pub async fn read_range_observed<H, HFut>(
+        &self,
+        path: &Path,
+        start: u64,
+        end: u64,
+        mut on_retry: H,
+    ) -> Result<Vec<u8>, BluError>
+    where
+        H: FnMut(usize, usize) -> HFut,
+        HFut: std::future::Future<Output = ()>,
+    {
+        if end <= start {
+            return Ok(Vec::new());
+        }
+        self.transport
+            .execute_bulk_observed(
+                || self.read_range_once(path, start, end),
+                move |attempt, max_attempts, _err| on_retry(attempt, max_attempts),
+            )
             .await
-            .map_err(|e| BluError::S3Error(format_s3_error(&e)))?;
-        Ok(body.into_bytes().to_vec())
     }
 
     /// Write data to a content-addressed path derived from the hash.
     ///
     /// Puts as `INTELLIGENT_TIERING` with `blu-role=blob` so bucket
     /// Intelligent-Tiering archive configs can filter blob objects.
-    /// Takes ownership of `data` and moves it into the put body (no
-    /// extra full-buffer copy).
+    /// Takes ownership of `data` and converts it to reference-counted
+    /// bytes exactly once, so a retry re-sends the same buffer without
+    /// another full-copy allocation.
     pub async fn write_data(&self, hash: &Hash, data: Vec<u8>) -> Result<PathBuf, BluError> {
         let path = super::path_for(hash)?;
         let key = self.path_to_key(&path);
+        let payload = bytes::Bytes::from(data);
 
         info!("S3 write: key={}", key);
 
-        let body = ByteStream::from(data);
-        self.client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .body(body)
-            .storage_class(StorageClass::IntelligentTiering)
-            .tagging(role_tagging_query(TAG_ROLE_BLOB))
-            .send()
-            .await
-            .map_err(|e| BluError::S3Error(format_s3_error(&e)))?;
+        self.transport
+            .execute_bulk(|| {
+                let body = ByteStream::from(payload.clone());
+                let key = key.clone();
+                async move {
+                    self.client
+                        .put_object()
+                        .bucket(&self.bucket)
+                        .key(&key)
+                        .body(body)
+                        .storage_class(StorageClass::IntelligentTiering)
+                        .tagging(role_tagging_query(TAG_ROLE_BLOB))
+                        .send()
+                        .await
+                        .map_err(|e| BluError::S3Error(format_sdk_error(&e)))?;
+                    Ok(())
+                }
+            })
+            .await?;
 
         Ok(path)
     }
 
     /// Check if a blob exists at the given path.
     pub async fn exists(&self, path: &Path) -> Result<bool, BluError> {
-        let key = self.path_to_key(path);
-
-        let result = self
-            .client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .send()
-            .await;
-
-        match result {
-            Ok(_) => Ok(true),
-            Err(err) => {
-                if let Some(service_err) = err.as_service_error() {
-                    if matches!(service_err, HeadObjectError::NotFound(_)) {
-                        return Ok(false);
-                    }
-                }
-                Err(BluError::S3Error(format_s3_error(&err)))
-            }
-        }
+        self.transport
+            .execute_metadata(|| self.exists_once(path))
+            .await
     }
 
     /// Delete a blob at the given path.
     pub async fn delete(&self, path: &Path) -> Result<(), BluError> {
-        let key = self.path_to_key(path);
-
-        self.client
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .send()
+        self.transport
+            .execute_metadata(|| self.delete_once(path))
             .await
-            .map_err(|e| BluError::S3Error(format_s3_error(&e)))?;
-
-        Ok(())
     }
 
     /// Write data to a known path in the backend (not hash-derived).
@@ -247,43 +277,36 @@ impl AmazonS3 {
     /// policy so non-blob objects stay hot.
     pub async fn write_to_path(&self, path: &Path, data: &[u8]) -> Result<(), BluError> {
         let key = self.path_to_key(path);
+        let payload = bytes::Bytes::copy_from_slice(data);
 
         info!("S3 write_to_path: key={}", key);
 
-        let body = ByteStream::from(data.to_vec());
-        self.client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .body(body)
-            .storage_class(StorageClass::Standard)
-            .tagging(role_tagging_query(TAG_ROLE_CATALOG))
-            .send()
+        self.transport
+            .execute_bulk(|| {
+                let body = ByteStream::from(payload.clone());
+                let key = key.clone();
+                async move {
+                    self.client
+                        .put_object()
+                        .bucket(&self.bucket)
+                        .key(&key)
+                        .body(body)
+                        .storage_class(StorageClass::Standard)
+                        .tagging(role_tagging_query(TAG_ROLE_CATALOG))
+                        .send()
+                        .await
+                        .map_err(|e| BluError::S3Error(format_sdk_error(&e)))?;
+                    Ok(())
+                }
+            })
             .await
-            .map_err(|e| BluError::S3Error(format_s3_error(&e)))?;
-
-        Ok(())
     }
 
     /// Read data from a known path in the backend (not hash-derived).
     pub async fn read_from_path(&self, path: &Path) -> Result<Vec<u8>, BluError> {
-        let key = self.path_to_key(path);
-
-        let object = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .send()
+        self.transport
+            .execute_bulk(|| self.read_from_path_once(path))
             .await
-            .map_err(|e| map_get_error(path, e))?;
-
-        let body = object
-            .body
-            .collect()
-            .await
-            .map_err(|e| BluError::S3Error(format_s3_error(&e)))?;
-        Ok(body.into_bytes().to_vec())
     }
 
     /// List relative paths of content-addressed blob objects under the
@@ -292,7 +315,9 @@ impl AmazonS3 {
     /// Uses paginated `ListObjectsV2` scoped to the `blobs/` prefix, so
     /// catalog material (`indexes/`, `keys/`) is never listed. Keys are
     /// returned without the configured prefix, matching local relative
-    /// paths.
+    /// paths. Each page is retried on its own, with its continuation
+    /// token captured per attempt, so a failure on page 47 retries page
+    /// 47 instead of restarting the listing.
     pub async fn list_blob_paths(&self) -> Result<Vec<PathBuf>, BluError> {
         let mut out = Vec::new();
         let vault_prefix = {
@@ -309,20 +334,29 @@ impl AmazonS3 {
 
         let mut continuation: Option<String> = None;
         loop {
-            let mut req = self
-                .client
-                .list_objects_v2()
-                .bucket(&self.bucket)
-                .prefix(&list_prefix)
-                .max_keys(1000);
-            if let Some(token) = continuation.take() {
-                req = req.continuation_token(token);
-            }
+            let page_token = continuation.take();
 
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| BluError::S3Error(format_s3_error(&e)))?;
+            let resp = self
+                .transport
+                .execute_metadata(|| {
+                    let token = page_token.clone();
+                    let list_prefix = list_prefix.clone();
+                    async move {
+                        let mut req = self
+                            .client
+                            .list_objects_v2()
+                            .bucket(&self.bucket)
+                            .prefix(&list_prefix)
+                            .max_keys(1000);
+                        if let Some(token) = token {
+                            req = req.continuation_token(token);
+                        }
+                        req.send()
+                            .await
+                            .map_err(|e| BluError::S3Error(format_sdk_error(&e)))
+                    }
+                })
+                .await?;
 
             for obj in resp.contents() {
                 let Some(key) = obj.key() else {
@@ -359,45 +393,9 @@ impl AmazonS3 {
 
     /// HeadObject probe for storage class, archive status, and restore state.
     pub async fn stat_object(&self, path: &Path) -> Result<ObjectStat, BluError> {
-        let key = self.path_to_key(path);
-
-        let resp = self
-            .client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .send()
+        self.transport
+            .execute_metadata(|| self.stat_object_once(path))
             .await
-            .map_err(|err| {
-                if let Some(service_err) = err.as_service_error() {
-                    if matches!(service_err, HeadObjectError::NotFound(_)) {
-                        return BluError::StorageFileNotFound {
-                            path: path.to_path_buf(),
-                        };
-                    }
-                }
-                BluError::S3Error(format_s3_error(&err))
-            })?;
-
-        let storage_class = resp.storage_class().map(|c| c.as_str().to_string());
-        let archive_status = resp.archive_status().map(|s| s.as_str().to_string());
-        let restore_header = resp.restore().map(|s| s.to_string());
-        let content_length = resp.content_length().map(|n| n as u64);
-
-        let availability = classify_availability(
-            storage_class.as_deref(),
-            archive_status.as_deref(),
-            restore_header.as_deref(),
-        );
-
-        Ok(ObjectStat {
-            path: path.to_path_buf(),
-            storage_class,
-            archive_status,
-            availability,
-            restore_header,
-            content_length,
-        })
     }
 
     /// Initiate RestoreObject for an archived object.
@@ -405,6 +403,9 @@ impl AmazonS3 {
     /// `prior` is an optional earlier HeadObject probe (e.g. from a
     /// thaw classification); when provided it is trusted and no new
     /// HEAD is issued. Pass `None` to re-probe current state first.
+    ///
+    /// The probe and the restore request are separate transport calls,
+    /// never nested, so `max_concurrency` of 1 cannot deadlock.
     ///
     /// Intelligent-Tiering archive tiers use `Tier` only (no `Days`).
     /// Classic Glacier / Deep Archive storage classes use `Days` plus
@@ -421,6 +422,8 @@ impl AmazonS3 {
         let stat = match prior {
             Some(s) => s,
             None => {
+                // Probe before taking a permit; the probe itself uses the
+                // transport and returns its permit before we ask for one.
                 owned = self.stat_object(path).await?;
                 &owned
             }
@@ -441,19 +444,26 @@ impl AmazonS3 {
 
         let restore_request = build_restore_request(stat.storage_class.as_deref(), opts.days, tier);
 
-        let result = self
-            .client
-            .restore_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .restore_request(restore_request)
-            .send()
-            .await;
-
-        match result {
-            Ok(_) => Ok(()),
-            Err(err) => map_restore_error(err),
-        }
+        self.transport
+            .execute_metadata(|| {
+                let request = restore_request.clone();
+                let key = key.clone();
+                async move {
+                    let result = self
+                        .client
+                        .restore_object()
+                        .bucket(&self.bucket)
+                        .key(&key)
+                        .restore_request(request)
+                        .send()
+                        .await;
+                    match result {
+                        Ok(_) => Ok(()),
+                        Err(err) => map_restore_error(err),
+                    }
+                }
+            })
+            .await
     }
 
     /// List the bucket's Intelligent-Tiering configurations and
@@ -463,23 +473,32 @@ impl AmazonS3 {
     /// only the presence of an enabled Deep Archive Access tiering is
     /// checked. Requires `s3:GetIntelligentTieringConfiguration`; an
     /// IAM denial surfaces as [`BluError::S3Error`] for the caller to
-    /// downgrade.
+    /// downgrade. Each page retries on its own continuation token.
     pub async fn intelligent_tiering_summary(&self) -> Result<Option<ItConfigSummary>, BluError> {
         let mut ids = Vec::new();
         let mut deep_archive_enabled = false;
         let mut continuation: Option<String> = None;
         loop {
-            let mut req = self
-                .client
-                .list_bucket_intelligent_tiering_configurations()
-                .bucket(&self.bucket);
-            if let Some(token) = continuation.take() {
-                req = req.continuation_token(token);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| BluError::S3Error(format_s3_error(&e)))?;
+            let page_token = continuation.take();
+
+            let resp = self
+                .transport
+                .execute_metadata(|| {
+                    let token = page_token.clone();
+                    async move {
+                        let mut req = self
+                            .client
+                            .list_bucket_intelligent_tiering_configurations()
+                            .bucket(&self.bucket);
+                        if let Some(token) = token {
+                            req = req.continuation_token(token);
+                        }
+                        req.send()
+                            .await
+                            .map_err(|e| BluError::S3Error(format_sdk_error(&e)))
+                    }
+                })
+                .await?;
 
             for cfg in resp.intelligent_tiering_configuration_list() {
                 ids.push(cfg.id().to_string());
@@ -508,6 +527,136 @@ impl AmazonS3 {
             deep_archive_enabled,
         }))
     }
+
+    async fn read_data_once(&self, path: &Path) -> Result<Vec<u8>, BluError> {
+        let object = self.get_object_once(path, None).await?;
+        let body = object
+            .body
+            .collect()
+            .await
+            .map_err(|e| BluError::S3Error(format_s3_error(&e)))?;
+        Ok(body.into_bytes().to_vec())
+    }
+
+    async fn read_range_once(
+        &self,
+        path: &Path,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, BluError> {
+        let object = self
+            .get_object_once(path, Some(format!("bytes={}-{}", start, end - 1)))
+            .await?;
+        let body = object
+            .body
+            .collect()
+            .await
+            .map_err(|e| BluError::S3Error(format_s3_error(&e)))?;
+        Ok(body.into_bytes().to_vec())
+    }
+
+    async fn get_object_once(
+        &self,
+        path: &Path,
+        range: Option<String>,
+    ) -> Result<aws_sdk_s3::operation::get_object::GetObjectOutput, BluError> {
+        let key = self.path_to_key(path);
+        let mut req = self.client.get_object().bucket(&self.bucket).key(&key);
+        if let Some(range) = range {
+            req = req.range(range);
+        }
+        req.send().await.map_err(|e| map_get_error(path, e))
+    }
+
+    async fn read_from_path_once(&self, path: &Path) -> Result<Vec<u8>, BluError> {
+        let object = self.get_object_once(path, None).await?;
+        let body = object
+            .body
+            .collect()
+            .await
+            .map_err(|e| BluError::S3Error(format_s3_error(&e)))?;
+        Ok(body.into_bytes().to_vec())
+    }
+
+    async fn exists_once(&self, path: &Path) -> Result<bool, BluError> {
+        let key = self.path_to_key(path);
+
+        let result = self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await;
+
+        match result {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                if let Some(service_err) = err.as_service_error() {
+                    if matches!(service_err, HeadObjectError::NotFound(_)) {
+                        return Ok(false);
+                    }
+                }
+                Err(BluError::S3Error(format_sdk_error(&err)))
+            }
+        }
+    }
+
+    async fn delete_once(&self, path: &Path) -> Result<(), BluError> {
+        let key = self.path_to_key(path);
+
+        self.client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await
+            .map_err(|e| BluError::S3Error(format_sdk_error(&e)))?;
+
+        Ok(())
+    }
+
+    async fn stat_object_once(&self, path: &Path) -> Result<ObjectStat, BluError> {
+        let key = self.path_to_key(path);
+
+        let resp = self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await
+            .map_err(|err| {
+                if let Some(service_err) = err.as_service_error() {
+                    if matches!(service_err, HeadObjectError::NotFound(_)) {
+                        return BluError::StorageFileNotFound {
+                            path: path.to_path_buf(),
+                        };
+                    }
+                }
+                BluError::S3Error(format_sdk_error(&err))
+            })?;
+
+        let storage_class = resp.storage_class().map(|c| c.as_str().to_string());
+        let archive_status = resp.archive_status().map(|s| s.as_str().to_string());
+        let restore_header = resp.restore().map(|s| s.to_string());
+        let content_length = resp.content_length().map(|n| n as u64);
+
+        let availability = classify_availability(
+            storage_class.as_deref(),
+            archive_status.as_deref(),
+            restore_header.as_deref(),
+        );
+
+        Ok(ObjectStat {
+            path: path.to_path_buf(),
+            storage_class,
+            archive_status,
+            availability,
+            restore_header,
+            content_length,
+        })
+    }
 }
 
 fn role_tagging_query(role: &str) -> String {
@@ -529,15 +678,44 @@ fn format_s3_error(err: &dyn std::error::Error) -> String {
     parts.join(": ")
 }
 
+/// Format an SDK error so the AWS service code and message are visible.
+///
+/// Without this, an `AccessDenied` body surfaces only as `"service
+/// error"`, which hides both the cause and the retry classification
+/// (permanent client errors must not be retried). The formatted string
+/// always ends with the plain [`format_s3_error`] rendering so the
+/// connector source chain is never lost.
+fn format_sdk_error<E>(err: &SdkError<E>) -> String
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+{
+    let mut parts = Vec::new();
+    if let Some(service_err) = err.as_service_error() {
+        if let Some(code) = service_err.code() {
+            parts.push(format!("code={code}"));
+        }
+        if let Some(message) = service_err.message() {
+            parts.push(message.to_string());
+        }
+    }
+    parts.push(format_s3_error(err));
+    parts.join(": ")
+}
+
 fn map_get_error(path: &Path, err: SdkError<GetObjectError>) -> BluError {
-    if let Some(GetObjectError::InvalidObjectState(state)) = err.as_service_error() {
-        return BluError::ObjectArchived {
+    match err.as_service_error() {
+        Some(GetObjectError::InvalidObjectState(state)) => BluError::ObjectArchived {
             path: path.to_path_buf(),
             storage_class: state.storage_class().map(|c| c.as_str().to_string()),
             access_tier: state.access_tier().map(|t| t.as_str().to_string()),
-        };
+        },
+        // A missing object never heals on a retry, so it must not look
+        // like a transient service error.
+        Some(GetObjectError::NoSuchKey(_)) => BluError::StorageFileNotFound {
+            path: path.to_path_buf(),
+        },
+        _ => BluError::S3Error(format_sdk_error(&err)),
     }
-    BluError::S3Error(format_s3_error(&err))
 }
 
 fn map_restore_error(err: SdkError<RestoreObjectError>) -> Result<(), BluError> {
@@ -555,7 +733,7 @@ fn map_restore_error(err: SdkError<RestoreObjectError>) -> Result<(), BluError> 
     if err.code() == Some("RestoreAlreadyInProgress") {
         return Ok(());
     }
-    Err(BluError::S3Error(format_s3_error(&err)))
+    Err(BluError::S3Error(format_sdk_error(&err)))
 }
 
 fn build_restore_request(storage_class: Option<&str>, days: u32, tier: Tier) -> RestoreRequest {
@@ -639,6 +817,7 @@ fn classify_availability(
 mod test {
     use super::*;
     use crate::hash::multihash;
+    use std::time::Duration;
 
     #[test]
     fn role_tagging_query_blob_and_catalog() {
@@ -646,11 +825,11 @@ mod test {
         assert_eq!(role_tagging_query(TAG_ROLE_CATALOG), "blu-role=catalog");
     }
 
-    /// Connect timeout must clear the 3.1s SDK default that timed out
-    /// simultaneous TLS handshakes on a high-latency link.
+    /// Connect and read timeouts come from the transport policy, clearing
+    /// the 3.1s SDK default that timed out simultaneous TLS handshakes.
     #[test]
     fn s3_timeout_config_sets_connect_and_read() {
-        let cfg = s3_timeout_config();
+        let cfg = s3_timeout_config(&TransportConfig::default());
         assert_eq!(cfg.connect_timeout(), Some(Duration::from_secs(15)));
         assert_eq!(cfg.read_timeout(), Some(Duration::from_secs(60)));
         assert_eq!(cfg.operation_timeout(), None);
@@ -660,7 +839,7 @@ mod test {
     /// enough for bandwidth-starved streams.
     #[test]
     fn s3_stall_config_keeps_protection_with_long_grace() {
-        let cfg = s3_stall_config();
+        let cfg = s3_stall_config(&TransportConfig::default());
         assert!(cfg.is_enabled());
         assert!(cfg.download_enabled());
         assert!(cfg.upload_enabled());

@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 mod intelligent_tiering;
 mod local;
 mod s3;
+mod transport;
+
+use std::future::Future;
 
 use crate::error::BluError;
 use crate::hash::Hash;
@@ -12,6 +15,11 @@ pub use intelligent_tiering::{
     apply_command_hint as intelligent_tiering_apply_hint,
     config_json as intelligent_tiering_config_json, DEFAULT_DEEP_ARCHIVE_DAYS,
     DEFAULT_IT_CONFIG_ID, MAX_ARCHIVE_DAYS, MIN_ARCHIVE_DAYS, MIN_DEEP_ARCHIVE_DAYS,
+};
+pub use transport::{
+    Transport, TransportConfig, DEFAULT_CONCURRENCY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_METADATA_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_RETRY_BASE_DELAY,
+    DEFAULT_RETRY_MAX_DELAY, DEFAULT_STALL_GRACE_PERIOD,
 };
 
 /// Top-level backend directory holding all content-addressed blobs.
@@ -129,11 +137,46 @@ impl BackendKind {
     // Note: this is only r/w'ing a blob (collection of chunks) at a time, so
     // around 8MiB by default ... maybe streaming doesn't make sense here.
 
+    /// Transport policy (concurrency budget and retry settings) this
+    /// backend applies to every operation.
+    pub fn transport(&self) -> &Transport {
+        match self {
+            Self::Local(b) => b.transport(),
+            Self::AmazonS3(b) => b.transport(),
+        }
+    }
+
+    /// Maximum storage operations this backend runs at once.
+    pub fn concurrency(&self) -> usize {
+        self.transport().concurrency()
+    }
+
     /// Read the data blob at the given path from the storage backend.
     pub async fn read_data(&self, path: &Path) -> Result<Vec<u8>, BluError> {
         match self {
             Self::Local(b) => b.read_data(path).await,
             Self::AmazonS3(b) => b.read_data(path).await,
+        }
+    }
+
+    /// Read the data blob at `path`, reporting each retry before it
+    /// happens.
+    ///
+    /// `on_retry` receives the upcoming attempt number and the attempt
+    /// limit. Retries happen inside the backend's [`Transport`], so the
+    /// caller observes the same policy that actually governs the call.
+    pub async fn read_data_observed<H, HFut>(
+        &self,
+        path: &Path,
+        on_retry: H,
+    ) -> Result<Vec<u8>, BluError>
+    where
+        H: FnMut(usize, usize) -> HFut,
+        HFut: Future<Output = ()>,
+    {
+        match self {
+            Self::Local(b) => b.read_data_observed(path, on_retry).await,
+            Self::AmazonS3(b) => b.read_data_observed(path, on_retry).await,
         }
     }
 
@@ -148,6 +191,27 @@ impl BackendKind {
         match self {
             Self::Local(b) => b.read_range(path, start, end).await,
             Self::AmazonS3(b) => b.read_range(path, start, end).await,
+        }
+    }
+
+    /// Read the byte range `[start, end)`, reporting each retry first.
+    ///
+    /// An empty window (`end <= start`) returns immediately without
+    /// consuming a concurrency slot.
+    pub async fn read_range_observed<H, HFut>(
+        &self,
+        path: &Path,
+        start: u64,
+        end: u64,
+        on_retry: H,
+    ) -> Result<Vec<u8>, BluError>
+    where
+        H: FnMut(usize, usize) -> HFut,
+        HFut: Future<Output = ()>,
+    {
+        match self {
+            Self::Local(b) => b.read_range_observed(path, start, end, on_retry).await,
+            Self::AmazonS3(b) => b.read_range_observed(path, start, end, on_retry).await,
         }
     }
 

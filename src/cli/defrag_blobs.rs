@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::blob::{delete_old_blobs, repack_blobs, rewrite_blobs};
 use crate::cli::clapargs::DefragBlobsArgs;
-use crate::cli::helpers::{load_config_and_keys, push_indexes_or_fail, LoadOptions};
+use crate::cli::helpers::{init_backend, load_config_and_keys, push_indexes_or_fail, LoadOptions};
 use crate::error::BluError;
 use crate::storage::BackendKind;
 use crate::v3format;
@@ -49,8 +49,7 @@ async fn repack(args: DefragBlobsArgs) -> Result<(), BluError> {
         return Ok(());
     }
 
-    let backend_name = args.backend.as_deref().unwrap_or(&cfg.default_backend);
-    let backend = cfg.init_named_backend(backend_name).await?;
+    let backend = init_backend(&cfg, args.backend.as_deref()).await?;
 
     let result = repack_blobs(&mut blob_index, &backend, &keys).await?;
 
@@ -81,8 +80,7 @@ async fn upgrade_format(args: DefragBlobsArgs) -> Result<(), BluError> {
     let (cfg, keys) = load_config_and_keys(&LoadOptions::default())?;
     let mut blob_index = cfg.load_blob_index(&keys)?;
 
-    let backend_name = args.backend.as_deref().unwrap_or(&cfg.default_backend);
-    let backend = cfg.init_named_backend(backend_name).await?;
+    let backend = init_backend(&cfg, args.backend.as_deref()).await?;
 
     let v2_blobs = scan_v2_blobs(&blob_index, &backend).await?;
 

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::cli::clapargs::ThawArgs;
-use crate::cli::helpers::{load_config_and_keys, LoadOptions};
+use crate::cli::helpers::{init_backend, load_config_and_keys, LoadOptions};
 use crate::error::BluError;
 use crate::storage::RestoreTier;
 use crate::thaw::{
@@ -11,9 +11,6 @@ use crate::thaw::{
     format_cold_summary, initiate_thaw, plan_blob_set, wait_until_readable, Selection,
     WAIT_POLL_INITIAL_SECS, WAIT_POLL_MAX_SECS,
 };
-
-const CLASSIFY_CONCURRENCY: usize = 16;
-const THAW_CONCURRENCY: usize = 8;
 
 /// Max indexed blobs a bare `blu thaw --status` will HEAD without an
 /// explicit selection. Larger indexes need `--all --status` (explicit
@@ -34,10 +31,7 @@ pub async fn thaw(args: ThawArgs) -> Result<(), BluError> {
     let plain_index = cfg.load_plain_index(&keys)?;
     let blob_index = cfg.load_blob_index_or_default(&keys);
 
-    let backend = match &args.backend {
-        Some(name) => cfg.init_named_backend(name).await?,
-        None => cfg.init_storage_backend().await?,
-    };
+    let backend = init_backend(&cfg, args.backend.as_deref()).await?;
 
     let blob_paths = if selection.is_empty() {
         if !args.status {
@@ -76,7 +70,7 @@ pub async fn thaw(args: ThawArgs) -> Result<(), BluError> {
         return Ok(());
     }
 
-    let mut plan = classify_blobs(&backend, &blob_paths, CLASSIFY_CONCURRENCY).await?;
+    let mut plan = classify_blobs(&backend, &blob_paths).await?;
     print_plan(&plan);
 
     if args.status {
@@ -103,7 +97,7 @@ pub async fn thaw(args: ThawArgs) -> Result<(), BluError> {
             opts.tier,
             opts.days,
         );
-        let init = initiate_thaw(&backend, &plan, &opts, THAW_CONCURRENCY).await?;
+        let init = initiate_thaw(&backend, &plan, &opts).await?;
         println!(
             "  initiated={} already_restoring={} failed={}",
             init.initiated.len(),
@@ -120,7 +114,7 @@ pub async fn thaw(args: ThawArgs) -> Result<(), BluError> {
             )));
         }
         // Refresh after initiate so status reflects Restoring.
-        plan = classify_blobs(&backend, &blob_paths, CLASSIFY_CONCURRENCY).await?;
+        plan = classify_blobs(&backend, &blob_paths).await?;
         print_plan(&plan);
     }
 
@@ -136,14 +130,7 @@ pub async fn thaw(args: ThawArgs) -> Result<(), BluError> {
             WAIT_POLL_MAX_SECS,
         );
         let timeout = args.timeout_hours.map(|h| Duration::from_secs(h * 3600));
-        plan = wait_until_readable(
-            &backend,
-            &blob_paths,
-            CLASSIFY_CONCURRENCY,
-            default_poll_backoff(),
-            timeout,
-        )
-        .await?;
+        plan = wait_until_readable(&backend, &blob_paths, default_poll_backoff(), timeout).await?;
         print_plan(&plan);
         println!("All requested blobs are readable");
     } else if plan.blocked_count() > 0 {

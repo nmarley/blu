@@ -31,7 +31,6 @@ pub use writer::execute_restore;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::block::ChunkMeta;
 use crate::error::BluError;
@@ -39,33 +38,26 @@ use crate::hash::Hash;
 
 /// Default number of blobs fetched, decrypted, and held at once.
 ///
-/// Three keeps a slow link busy while capping worst-case resident
-/// plaintext near three blob capacities.
-pub const DEFAULT_MAX_INFLIGHT_BLOBS: usize = 3;
-
-/// Default attempts per blob fetch, including the first.
-pub const DEFAULT_FETCH_MAX_ATTEMPTS: usize = 3;
-
-/// Default base delay for blob fetch backoff: 1s, then 2s.
-pub const DEFAULT_FETCH_BACKOFF_BASE: Duration = Duration::from_secs(1);
+/// Matches the default storage concurrency budget: three keeps a slow
+/// link busy while capping worst-case resident plaintext near three blob
+/// capacities.
+pub const DEFAULT_MAX_INFLIGHT_BLOBS: usize = crate::storage::DEFAULT_CONCURRENCY;
 
 /// Tuning for [`execute_restore`].
+///
+/// Retry policy is not duplicated here: every fetch runs through the
+/// backend's [`Transport`](crate::storage::Transport), which owns the
+/// attempt count and backoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreConfig {
     /// Maximum number of blob groups held in flight at once (at least 1).
     pub max_inflight_blobs: usize,
-    /// Attempts per blob fetch, including the first (at least 1).
-    pub max_attempts: usize,
-    /// Base delay for fetch backoff; doubles per retry.
-    pub backoff_base: Duration,
 }
 
 impl Default for RestoreConfig {
     fn default() -> Self {
         Self {
             max_inflight_blobs: DEFAULT_MAX_INFLIGHT_BLOBS,
-            max_attempts: DEFAULT_FETCH_MAX_ATTEMPTS,
-            backoff_base: DEFAULT_FETCH_BACKOFF_BASE,
         }
     }
 }

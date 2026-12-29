@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use crate::cli::clapargs::RestoreArgs;
-use crate::cli::helpers::{load_config_and_keys, LoadOptions};
+use crate::cli::helpers::{init_backend, load_config_and_keys, LoadOptions};
 use crate::cli::progress::should_draw_progress;
 use crate::error::BluError;
 use crate::format::human_bytes;
@@ -16,12 +16,6 @@ use crate::thaw::{
     self, blocked_restore_error, classify_blobs, default_poll_backoff, default_restore_options,
     format_cold_summary, initiate_thaw, wait_until_readable, Selection,
 };
-
-/// Concurrent HEAD requests used to classify blob availability before
-/// restore. Eight keeps the initial burst from stampeding TLS
-/// handshakes on a slow link.
-const COLD_CLASSIFY_CONCURRENCY: usize = 8;
-const COLD_THAW_CONCURRENCY: usize = 8;
 
 /// Refresh interval for the interactive restore bar, so it never looks
 /// wedged while a single blob is in flight.
@@ -54,10 +48,7 @@ pub async fn restore(args: RestoreArgs) -> Result<(), BluError> {
     let plain_index = cfg.load_plain_index(&keys)?;
     let blob_index = cfg.load_blob_index_or_default(&keys);
 
-    let backend = match &args.backend {
-        Some(name) => cfg.init_named_backend(name).await?,
-        None => cfg.init_storage_backend().await?,
-    };
+    let backend = init_backend(&cfg, args.backend.as_deref()).await?;
 
     let matched = thaw::match_files(&plain_index, &selection)?;
     if matched.is_empty() {
@@ -94,7 +85,10 @@ pub async fn restore(args: RestoreArgs) -> Result<(), BluError> {
     thaw_needed_blobs(&args, &backend, &needed_blob_paths).await?;
 
     reporter.begin(&plan);
-    let result = execute_restore(plan, &backend, &keys, RestoreConfig::default(), |event| {
+    let config = RestoreConfig {
+        max_inflight_blobs: backend.concurrency(),
+    };
+    let result = execute_restore(plan, &backend, &keys, config, |event| {
         reporter.on_event(event)
     })
     .await;
@@ -114,7 +108,7 @@ async fn thaw_needed_blobs(
     blob_paths: &[PathBuf],
 ) -> Result<(), BluError> {
     let do_thaw = args.thaw || args.wait;
-    let mut cold = classify_blobs(backend, blob_paths, COLD_CLASSIFY_CONCURRENCY).await?;
+    let mut cold = classify_blobs(backend, blob_paths).await?;
 
     if cold.blocked_count() > 0 || !cold.errors.is_empty() || !cold.missing.is_empty() {
         println!("Cold status: {}", format_cold_summary(&cold));
@@ -147,7 +141,7 @@ async fn thaw_needed_blobs(
             "Initiating thaw for {} archived blob(s)...",
             cold.archived.len()
         );
-        let init = initiate_thaw(backend, &cold, &opts, COLD_THAW_CONCURRENCY).await?;
+        let init = initiate_thaw(backend, &cold, &opts).await?;
         if !init.failed.is_empty() {
             for (path, err) in &init.failed {
                 eprintln!("  failed {}: {}", path.display(), err);
@@ -157,7 +151,7 @@ async fn thaw_needed_blobs(
                 init.failed.len()
             )));
         }
-        cold = classify_blobs(backend, blob_paths, COLD_CLASSIFY_CONCURRENCY).await?;
+        cold = classify_blobs(backend, blob_paths).await?;
     }
 
     if cold.blocked_count() > 0 {
@@ -171,14 +165,7 @@ async fn thaw_needed_blobs(
         let timeout = args
             .timeout_hours
             .map(|hours| std::time::Duration::from_secs(hours * 3600));
-        cold = wait_until_readable(
-            backend,
-            blob_paths,
-            COLD_CLASSIFY_CONCURRENCY,
-            default_poll_backoff(),
-            timeout,
-        )
-        .await?;
+        cold = wait_until_readable(backend, blob_paths, default_poll_backoff(), timeout).await?;
     }
 
     if cold.blocked_count() > 0 {

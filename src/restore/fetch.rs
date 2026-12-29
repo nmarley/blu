@@ -1,10 +1,15 @@
 //! Blob fetching and decryption for restore.
 //!
 //! A producer admits at most `max_inflight_blobs` blob groups, each one
-//! fetched (with bounded retries), decrypted under a single decrypt slot, and
-//! handed to the writer together with its in-flight permit. The writer drops
-//! that permit only after the blob's chunks are on disk, so memory is bounded
-//! end to end.
+//! fetched, decrypted under a single decrypt slot, and handed to the writer
+//! together with its in-flight permit. The writer drops that permit only after
+//! the blob's chunks are on disk, so memory is bounded end to end.
+//!
+//! Retries live in the backend [`Transport`](crate::storage::Transport), not
+//! here: each read goes through the observed variant so this layer still
+//! reports every retry as a [`RestoreEvent::BlobRetrying`].
+//!
+//! [`RestoreEvent::BlobRetrying`]: super::RestoreEvent::BlobRetrying
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,11 +23,8 @@ use crate::dek_provider::{
     decrypt_envelope, decrypt_v3_segments_into, last_segment_for, DekProvider,
 };
 use crate::error::BluError;
-use crate::retry::retry_with_backoff_if;
 use crate::storage;
 use crate::v3format;
-
-use super::RestoreConfig;
 
 /// Leading bytes probed to read a blob's format version and v3 header.
 ///
@@ -51,7 +53,6 @@ pub(super) struct BlobFetchJob {
 pub(super) struct ProducerEnv {
     pub(super) backend: storage::BackendKind,
     pub(super) keys: DekProvider,
-    pub(super) config: RestoreConfig,
     pub(super) inflight_sem: Arc<Semaphore>,
     pub(super) decrypt_sem: Arc<Semaphore>,
     pub(super) cancel: Arc<AtomicBool>,
@@ -87,7 +88,6 @@ pub(super) async fn run_producer(env: ProducerEnv, jobs: Vec<BlobFetchJob>) {
     let ProducerEnv {
         backend,
         keys,
-        config,
         inflight_sem,
         decrypt_sem,
         cancel,
@@ -114,7 +114,6 @@ pub(super) async fn run_producer(env: ProducerEnv, jobs: Vec<BlobFetchJob>) {
 
         let backend = backend.clone();
         let keys = keys.clone();
-        let config = config.clone();
         let decrypt_sem = Arc::clone(&decrypt_sem);
         let cancel = Arc::clone(&cancel);
         let tx = tx.clone();
@@ -123,7 +122,7 @@ pub(super) async fn run_producer(env: ProducerEnv, jobs: Vec<BlobFetchJob>) {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            match fetch_blob_plaintext(&job, &backend, &keys, &decrypt_sem, &config, &tx).await {
+            match fetch_blob_plaintext(&job, &backend, &keys, &decrypt_sem, &tx).await {
                 Ok((decompressed, fetched_bytes)) => {
                     let _ = tx
                         .send(WorkerMessage::BlobReady {
@@ -187,33 +186,28 @@ async fn fetch_blob_plaintext(
     backend: &storage::BackendKind,
     keys: &DekProvider,
     decrypt_sem: &Arc<Semaphore>,
-    config: &RestoreConfig,
     tx: &mpsc::Sender<WorkerMessage>,
 ) -> Result<(Vec<u8>, u64), BluError> {
     let path = job.blob_path.as_path();
 
     let Some(max_compressed_end) = job.prefix_compressed_end else {
-        let raw = fetch_with_retry(config, path, tx, || backend.read_data(path)).await?;
+        let raw = read_whole_blob(backend, path, tx).await?;
         let fetched_bytes = raw.len() as u64;
         let decompressed = decrypt_raw_blob(raw, keys, decrypt_sem).await?;
         return Ok((decompressed, fetched_bytes));
     };
 
-    let probe = fetch_with_retry(config, path, tx, || {
-        backend.read_range(path, 0, V3_HEADER_PROBE_BYTES)
-    })
-    .await?;
+    let probe = read_range(backend, path, 0, V3_HEADER_PROBE_BYTES, tx).await?;
 
     if v3format::peek_version(&probe) != Some(v3format::FORMAT_VERSION_V3) {
         // v2 (or an unreadable head): the whole box has to be read.
-        let raw = fetch_with_retry(config, path, tx, || backend.read_data(path)).await?;
+        let raw = read_whole_blob(backend, path, tx).await?;
         let fetched_bytes = probe.len() as u64 + raw.len() as u64;
         let decompressed = decrypt_raw_blob(raw, keys, decrypt_sem).await?;
         return Ok((decompressed, fetched_bytes));
     }
 
-    let (header, payload_offset, mut buffer) =
-        read_v3_header(backend, path, probe, config, tx).await?;
+    let (header, payload_offset, mut buffer) = read_v3_header(backend, path, probe, tx).await?;
 
     let up_to_seg = last_segment_for(max_compressed_end, header.segment_size);
     if up_to_seg >= header.segment_count {
@@ -237,10 +231,7 @@ async fn fetch_blob_plaintext(
         })?;
 
     if prefix_end > buffer.len() as u64 {
-        let tail = fetch_with_retry(config, path, tx, || {
-            backend.read_range(path, buffer.len() as u64, prefix_end)
-        })
-        .await?;
+        let tail = read_range(backend, path, buffer.len() as u64, prefix_end, tx).await?;
         buffer.extend_from_slice(&tail);
     }
     let fetched_bytes = buffer.len() as u64;
@@ -256,7 +247,6 @@ async fn read_v3_header(
     backend: &storage::BackendKind,
     path: &Path,
     mut probe: Vec<u8>,
-    config: &RestoreConfig,
     tx: &mpsc::Sender<WorkerMessage>,
 ) -> Result<(v3format::V3Header, usize, Vec<u8>), BluError> {
     if let Some(len_field) = probe.get(8..12) {
@@ -282,9 +272,13 @@ async fn read_v3_header(
             )));
         }
         if full_header_len > probe.len() {
-            let tail = fetch_with_retry(config, path, tx, || {
-                backend.read_range(path, probe.len() as u64, full_header_len as u64)
-            })
+            let tail = read_range(
+                backend,
+                path,
+                probe.len() as u64,
+                full_header_len as u64,
+                tx,
+            )
             .await?;
             probe.extend_from_slice(&tail);
         }
@@ -294,37 +288,52 @@ async fn read_v3_header(
     Ok((header, payload_offset, probe))
 }
 
-/// Run one backend GET with bounded retries, reporting each retry.
-async fn fetch_with_retry<F, Fut>(
-    config: &RestoreConfig,
+/// One whole-blob GET, reporting each transport retry.
+async fn read_whole_blob(
+    backend: &storage::BackendKind,
     path: &Path,
     tx: &mpsc::Sender<WorkerMessage>,
-    op: F,
-) -> Result<Vec<u8>, BluError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<u8>, BluError>>,
-{
-    retry_with_backoff_if(
-        op,
-        config.max_attempts,
-        config.backoff_base,
-        is_retryable_fetch_error,
-        |attempt, max_attempts, _err| {
-            let tx = tx.clone();
-            let blob_path = path.to_path_buf();
-            async move {
-                let _ = tx
-                    .send(WorkerMessage::Retrying {
-                        blob_path,
-                        attempt,
-                        max_attempts,
-                    })
-                    .await;
-            }
-        },
-    )
-    .await
+) -> Result<Vec<u8>, BluError> {
+    backend
+        .read_data_observed(path, |attempt, max_attempts| {
+            report_retry(tx, path, attempt, max_attempts)
+        })
+        .await
+}
+
+/// One ranged GET, reporting each transport retry.
+async fn read_range(
+    backend: &storage::BackendKind,
+    path: &Path,
+    start: u64,
+    end: u64,
+    tx: &mpsc::Sender<WorkerMessage>,
+) -> Result<Vec<u8>, BluError> {
+    backend
+        .read_range_observed(path, start, end, |attempt, max_attempts| {
+            report_retry(tx, path, attempt, max_attempts)
+        })
+        .await
+}
+
+/// Forward a transport retry to the writer as a progress fact.
+fn report_retry(
+    tx: &mpsc::Sender<WorkerMessage>,
+    path: &Path,
+    attempt: usize,
+    max_attempts: usize,
+) -> impl std::future::Future<Output = ()> {
+    let tx = tx.clone();
+    let blob_path = path.to_path_buf();
+    async move {
+        let _ = tx
+            .send(WorkerMessage::Retrying {
+                blob_path,
+                attempt,
+                max_attempts,
+            })
+            .await;
+    }
 }
 
 /// Run `work` on the blocking pool while holding the single decrypt slot.
@@ -404,12 +413,6 @@ async fn decrypt_v3_prefix(
         }
     })
     .await
-}
-
-/// Only transient S3 failures are worth another blob read. Archived objects,
-/// local IO errors, and decrypt failures will not heal.
-pub(super) fn is_retryable_fetch_error(err: &BluError) -> bool {
-    matches!(err, BluError::S3Error(_))
 }
 
 /// Decrypt and decompress a whole blob file into plaintext chunk packing.

@@ -5,7 +5,7 @@
 
 use crate::block::PlainIndex;
 use crate::cli::clapargs::PullArgs;
-use crate::cli::helpers::{load_config_and_keys, LoadOptions};
+use crate::cli::helpers::{self, load_config_and_keys, LoadOptions};
 use crate::config::Config;
 use crate::dek_provider::DekProvider;
 use crate::error::BluError;
@@ -20,10 +20,7 @@ pub async fn pull(args: PullArgs) -> Result<(), BluError> {
 
     let (cfg, keys) = load_config_and_keys(&LoadOptions::default())?;
 
-    let backend = match &args.backend {
-        Some(name) => cfg.init_named_backend(name).await?,
-        None => cfg.init_storage_backend().await?,
-    };
+    let backend = helpers::init_backend(&cfg, args.backend.as_deref()).await?;
 
     if args.force {
         println!("Resetting local catalog from remote (hard reset)...");

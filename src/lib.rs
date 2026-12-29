@@ -58,7 +58,7 @@ pub mod io;
 pub mod keys;
 /// bounded-memory streaming restore engine (plan, then fetch-write-verify)
 pub mod restore;
-/// bounded retry with exponential backoff
+/// bounded retry with jittered exponential backoff
 pub mod retry;
 /// search index for filenames
 pub mod search;

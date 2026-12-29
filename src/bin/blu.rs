@@ -20,8 +20,9 @@ pub async fn run() -> Result<(), BluError> {
     let args = clapargs::Args::parse();
     init_logger(args.verbose, &args.action);
 
-    // Set global no-passphrase flag from CLI args
+    // Set global flags from CLI args
     helpers::set_no_passphrase(args.no_passphrase);
+    helpers::set_jobs(args.jobs);
 
     // Commands that do not require a blu repository
     match &args.action {

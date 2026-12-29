@@ -10,12 +10,14 @@ use std::path::{Path, PathBuf};
 use age::Identity;
 
 use crate::cli::clapargs::OpenArgs;
+use crate::cli::helpers;
 use crate::cli::passphrase;
 use crate::cli::{global_identity_age_path, load_global_identity};
 use crate::config::{self, backend::BackendConfig, EncryptionConfig};
 use crate::error::BluError;
 use crate::keys;
 use crate::keys::kek::KekStore;
+use crate::storage::TransportConfig;
 
 /// Resolved inputs for opening a vault (no interactive prompts).
 pub struct OpenVaultParams {
@@ -34,7 +36,18 @@ pub struct OpenVaultParams {
 ///
 /// Does not generate a KEK. Fails if `.blu/config.toml` already exists
 /// or if the remote has no KEK metadata.
+///
+/// Uses the default transport policy; the CLI path passes `--jobs`
+/// through [`open_vault_with_transport`].
 pub async fn open_vault(params: OpenVaultParams) -> Result<PathBuf, BluError> {
+    open_vault_with_transport(params, TransportConfig::default()).await
+}
+
+/// Create a local vault config with an explicit transport policy.
+pub async fn open_vault_with_transport(
+    params: OpenVaultParams,
+    transport: TransportConfig,
+) -> Result<PathBuf, BluError> {
     let dir = &params.dir;
     fs::create_dir_all(dir)?;
 
@@ -67,7 +80,7 @@ pub async fn open_vault(params: OpenVaultParams) -> Result<PathBuf, BluError> {
 
     // Re-read so basedir/backends match on-disk layout after save.
     let cfg = config::read_config(dir)?;
-    let backend = cfg.init_storage_backend().await?;
+    let backend = cfg.init_storage_backend_with(transport).await?;
 
     println!("Pulling KEK store and indexes from backend...");
     cfg.pull_indexes(&backend).await?;
@@ -136,12 +149,15 @@ pub async fn open(args: OpenArgs) -> Result<(), BluError> {
     println!("Opening blu vault in {}", abs_path.display());
     println!("PQ key: {}...", &pq_recipient[..40.min(pq_recipient.len())]);
 
-    let config_path = open_vault(OpenVaultParams {
-        dir: abs_path.clone(),
-        pq_recipient: pq_recipient.clone(),
-        backend_name: args.backend_name,
-        backend,
-    })
+    let config_path = open_vault_with_transport(
+        OpenVaultParams {
+            dir: abs_path.clone(),
+            pq_recipient: pq_recipient.clone(),
+            backend_name: args.backend_name,
+            backend,
+        },
+        helpers::transport_config(),
+    )
     .await?;
 
     // Verify this identity can unwrap the pulled KEK.

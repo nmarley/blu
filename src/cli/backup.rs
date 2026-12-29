@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use crate::blob::{BlobBuffer, BlobBufferEvent};
 use crate::block::IndexReporter;
 use crate::cli::clapargs::BackupArgs;
-use crate::cli::helpers::{load_config_and_keys, push_indexes_or_fail, LoadOptions};
+use crate::cli::helpers::{init_backend, load_config_and_keys, push_indexes_or_fail, LoadOptions};
 use crate::cli::progress::{
     apply_backup_event, should_draw_progress, BackupEvent, BackupPhase, BackupProgress,
     BackupUiState, ChannelProgress, NullProgress, ProgressUi,
@@ -89,10 +89,7 @@ async fn run_backup(args: BackupArgs, progress: Arc<dyn BackupProgress>) -> Resu
     cfg.write_plain_index(&plain_index, &keys)?;
 
     let mut blob_index = cfg.load_blob_index_or_default(&keys);
-    let backend = match &args.backend {
-        Some(name) => cfg.init_named_backend(name).await?,
-        None => cfg.init_storage_backend().await?,
-    };
+    let backend = init_backend(&cfg, args.backend.as_deref()).await?;
 
     let (missing_chunks, missing_bytes) = plan_encrypt_work(&plain_index, &blob_index);
     progress.emit(BackupEvent::Phase(BackupPhase::EncryptUpload));

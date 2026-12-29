@@ -6,11 +6,10 @@
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use tempfile::{tempdir, TempDir};
 
-use super::fetch::{decrypt_blob_to_plaintext, is_retryable_fetch_error};
+use super::fetch::decrypt_blob_to_plaintext;
 use super::writer::verify_chunk_bytes;
 use super::{execute_restore, part_path_for, plan_restore, RestoreConfig, RestoreEvent};
 use crate::blob::{BlobBlockLocation, BlobIndex};
@@ -32,12 +31,10 @@ fn local_keys() -> DekProvider {
     }
 }
 
-/// Fast retries so failure-path tests do not sleep.
+/// Two blobs in flight is enough to exercise the ordering logic.
 fn test_config() -> RestoreConfig {
     RestoreConfig {
         max_inflight_blobs: 2,
-        max_attempts: 2,
-        backoff_base: Duration::ZERO,
     }
 }
 
@@ -289,23 +286,30 @@ fn verify_chunk_bytes_rejects_size_and_hash_mismatch() {
     );
 }
 
+/// Restore fetches retry exactly what the storage transport retries, so
+/// the predicate under test is the transport's own.
 #[test]
-fn fetch_retry_predicate_allows_only_s3_errors() {
-    assert!(is_retryable_fetch_error(&BluError::S3Error(
-        "stalled stream".to_string()
+fn fetch_retry_predicate_allows_only_retryable_errors() {
+    let retryable = crate::retry::is_retryable_storage_error;
+    assert!(retryable(&BluError::S3Error("stalled stream".to_string())));
+    assert!(!retryable(&BluError::S3Error(
+        "code=AccessDenied: Access Denied".to_string()
     )));
-    assert!(!is_retryable_fetch_error(&BluError::StorageError(
+    assert!(!retryable(&BluError::StorageError(
         "missing blob".to_string()
     )));
-    assert!(!is_retryable_fetch_error(&BluError::ObjectArchived {
+    assert!(!retryable(&BluError::StorageFileNotFound {
+        path: PathBuf::from("blobs/6/example"),
+    }));
+    assert!(!retryable(&BluError::ObjectArchived {
         path: PathBuf::from("blobs/6/example"),
         storage_class: Some("INTELLIGENT_TIERING".to_string()),
         access_tier: Some("ARCHIVE_ACCESS".to_string()),
     }));
-    assert!(!is_retryable_fetch_error(&BluError::Io(
-        std::io::Error::other("disk read")
-    )));
-    assert!(!is_retryable_fetch_error(&BluError::DecryptionFailed(
+    assert!(!retryable(&BluError::Io(std::io::Error::other(
+        "disk read"
+    ))));
+    assert!(!retryable(&BluError::DecryptionFailed(
         "bad key".to_string()
     )));
 }

@@ -6,29 +6,54 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
+use super::transport::Transport;
 use crate::error::BluError;
 use crate::hash::Hash;
 
 /// Local storage backend for managing data on a local filesystem.
 ///
-/// Tracks a cumulative count of bytes returned by read operations as an
-/// observability hook. The counter is shared across clones (it lives
-/// behind an `Arc`), so a cloned backend handed to a reader still
-/// reports its fetches through the original. It defaults to zero and
-/// costs a single relaxed atomic add per read.
+/// Tracks a cumulative count of bytes returned by read operations and a
+/// count of metadata probes as observability hooks. Both counters are
+/// shared across clones (they live behind `Arc`s), so a cloned backend
+/// handed to a reader still reports through the original. They default
+/// to zero and cost a single relaxed atomic add per operation.
+///
+/// Filesystem I/O methods run through the shared [`Transport`], so the
+/// process-wide concurrency budget applies to local disk exactly as it does
+/// to S3. Local failures are `Io` / `StorageFileNotFound`, which the
+/// transport treats as non-retryable, so this adds no spurious retries.
+/// The no-op archive methods ([`Local::restore_object`] and
+/// [`Local::intelligent_tiering_summary`]) return without touching I/O or
+/// the transport.
 #[derive(Default, Debug, Clone)]
 pub struct Local {
     datadir: PathBuf,
     bytes_read: Arc<AtomicU64>,
+    stat_calls: Arc<AtomicU64>,
+    transport: Transport,
 }
 
 impl Local {
-    /// Create a new Local storage backend with the given datadir.
+    /// Create a new Local storage backend with the given datadir and the
+    /// default transport policy.
     pub fn new<P: AsRef<Path>>(datadir: P) -> Self {
+        Self::with_transport(datadir, super::TransportConfig::default())
+    }
+
+    /// Create a Local storage backend with an explicit transport policy.
+    pub fn with_transport<P: AsRef<Path>>(datadir: P, transport: super::TransportConfig) -> Self {
         Self {
             datadir: datadir.as_ref().to_path_buf(),
             bytes_read: Arc::new(AtomicU64::new(0)),
+            stat_calls: Arc::new(AtomicU64::new(0)),
+            transport: Transport::new(transport),
         }
+    }
+
+    /// Transport policy (concurrency budget and retry settings) this
+    /// backend applies to every operation.
+    pub fn transport(&self) -> &Transport {
+        &self.transport
     }
 
     /// Total bytes returned by `read_data` and `read_range` on this
@@ -36,6 +61,12 @@ impl Local {
     /// prefix-fetch win against a v2 whole-blob read.
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read.load(Ordering::Relaxed)
+    }
+
+    /// Metadata probes (`exists` plus `stat_object`) on this backend
+    /// (and its clones) since creation.
+    pub fn stat_calls(&self) -> u64 {
+        self.stat_calls.load(Ordering::Relaxed)
     }
 
     /// Absolute path of the on-disk data directory. Exposed so tests
@@ -52,11 +83,27 @@ impl Local {
     /// `blobs/d/dd4/dd4ce/dd4ce38e...`). The backend prepends
     /// `self.datadir` to resolve the full filesystem path.
     pub async fn read_data(&self, path: &Path) -> Result<Vec<u8>, BluError> {
-        let full_path = self.datadir.join(path);
-        let data = tokio::fs::read(&full_path).await?;
-        self.bytes_read
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        Ok(data)
+        self.transport
+            .execute_bulk(|| self.read_data_once(path))
+            .await
+    }
+
+    /// Read the data blob at `path`, reporting each retry first.
+    pub async fn read_data_observed<H, HFut>(
+        &self,
+        path: &Path,
+        mut on_retry: H,
+    ) -> Result<Vec<u8>, BluError>
+    where
+        H: FnMut(usize, usize) -> HFut,
+        HFut: std::future::Future<Output = ()>,
+    {
+        self.transport
+            .execute_bulk_observed(
+                || self.read_data_once(path),
+                move |attempt, max_attempts, _err| on_retry(attempt, max_attempts),
+            )
+            .await
     }
 
     /// Read the byte range `[start, end)` (end exclusive) of the file
@@ -67,6 +114,154 @@ impl Local {
     /// file length returns the available tail. A `start` past EOF
     /// yields an empty vector.
     pub async fn read_range(&self, path: &Path, start: u64, end: u64) -> Result<Vec<u8>, BluError> {
+        if end <= start {
+            return Ok(Vec::new());
+        }
+        self.transport
+            .execute_bulk(|| self.read_range_once(path, start, end))
+            .await
+    }
+
+    /// Read the byte range `[start, end)`, reporting each retry first.
+    pub async fn read_range_observed<H, HFut>(
+        &self,
+        path: &Path,
+        start: u64,
+        end: u64,
+        mut on_retry: H,
+    ) -> Result<Vec<u8>, BluError>
+    where
+        H: FnMut(usize, usize) -> HFut,
+        HFut: std::future::Future<Output = ()>,
+    {
+        if end <= start {
+            return Ok(Vec::new());
+        }
+        self.transport
+            .execute_bulk_observed(
+                || self.read_range_once(path, start, end),
+                move |attempt, max_attempts, _err| on_retry(attempt, max_attempts),
+            )
+            .await
+    }
+
+    /// Write data to a content-addressed path derived from the hash.
+    ///
+    /// Returns the relative content-addressed path (e.g.,
+    /// `blobs/d/dd4/dd4ce/dd4ce38e...`), consistent with
+    /// `AmazonS3::write_data`.
+    ///
+    /// Takes ownership of `data` and moves it straight into the writer, so
+    /// a large blob is never copied. Local write failures are `Io` errors,
+    /// which never heal on a retry, so the write is a single attempt that
+    /// still counts against the shared concurrency budget.
+    ///
+    /// The write is atomic: a crash or power loss either leaves the
+    /// previous blob (usually absent) or the complete new one.
+    pub async fn write_data(&self, hash: &Hash, data: Vec<u8>) -> Result<PathBuf, BluError> {
+        let hash_path = super::path_for(hash)?;
+        let full_path = self.datadir.join(&hash_path);
+        self.transport
+            .execute_once(crate::io::atomic_write_async(full_path, data))
+            .await?;
+        Ok(hash_path)
+    }
+
+    /// Check if a blob exists at the given relative path.
+    ///
+    /// The path should be a relative content-addressed path. The backend
+    /// prepends `self.datadir` to resolve the full filesystem path.
+    pub async fn exists(&self, path: &Path) -> Result<bool, BluError> {
+        self.transport
+            .execute_metadata(|| self.exists_once(path))
+            .await
+    }
+
+    /// Delete a blob at the given relative path.
+    ///
+    /// The path should be a relative content-addressed path. The backend
+    /// prepends `self.datadir` to resolve the full filesystem path.
+    pub async fn delete(&self, path: &Path) -> Result<(), BluError> {
+        self.transport
+            .execute_metadata(|| self.delete_once(path))
+            .await
+    }
+
+    /// Write data to a known path in the backend (not hash-derived).
+    ///
+    /// The caller's slice is copied exactly once, because the atomic writer
+    /// needs an owned buffer. Parent directories are created when missing,
+    /// and the write is atomic: an interrupted write never leaves a
+    /// truncated file at `path`.
+    pub async fn write_to_path(&self, path: &Path, data: &[u8]) -> Result<(), BluError> {
+        let full_path = self.datadir.join(path);
+        self.transport
+            .execute_once(crate::io::atomic_write_async(full_path, data.to_vec()))
+            .await
+    }
+
+    /// Read data from a known path in the backend (not hash-derived).
+    pub async fn read_from_path(&self, path: &Path) -> Result<Vec<u8>, BluError> {
+        self.transport
+            .execute_bulk(|| self.read_from_path_once(path))
+            .await
+    }
+
+    /// List relative paths of content-addressed blob files under datadir.
+    ///
+    /// Walks only the `blobs/` subtree, so catalog material (`indexes/`,
+    /// `keys/`) is never listed. Missing datadir or `blobs/` dir yields
+    /// an empty list (not an error). Dot-prefixed entries are skipped so
+    /// a `.blu-tmp-*` file left behind by a hard power-off is not
+    /// mistaken for a blob.
+    ///
+    /// A directory walk of a large datadir is allowed to take as long as
+    /// it needs, so this uses the uncapped bulk path rather than the
+    /// metadata wall clock.
+    pub async fn list_blob_paths(&self) -> Result<Vec<PathBuf>, BluError> {
+        self.transport
+            .execute_bulk(|| self.list_blob_paths_once())
+            .await
+    }
+
+    /// Local files are always immediately available.
+    pub async fn stat_object(&self, path: &Path) -> Result<super::ObjectStat, BluError> {
+        self.transport
+            .execute_metadata(|| self.stat_object_once(path))
+            .await
+    }
+
+    /// No-op: local objects are never archived.
+    pub async fn restore_object(
+        &self,
+        _path: &Path,
+        _prior: Option<&super::ObjectStat>,
+        _opts: &super::RestoreOptions,
+    ) -> Result<(), BluError> {
+        Ok(())
+    }
+
+    /// No bucket configuration exists for local backends.
+    pub async fn intelligent_tiering_summary(
+        &self,
+    ) -> Result<Option<super::ItConfigSummary>, BluError> {
+        Ok(None)
+    }
+
+    async fn read_data_once(&self, path: &Path) -> Result<Vec<u8>, BluError> {
+        let full_path = self.datadir.join(path);
+        let data = tokio::fs::read(&full_path).await?;
+        self.bytes_read
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(data)
+    }
+
+    async fn read_range_once(
+        &self,
+        path: &Path,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, BluError> {
         let full_path = self.datadir.join(path);
         let mut file = tokio::fs::File::open(&full_path).await?;
         file.seek(SeekFrom::Start(start)).await?;
@@ -79,74 +274,32 @@ impl Local {
         Ok(buf)
     }
 
-    /// Write data to a content-addressed path derived from the hash.
-    ///
-    /// Returns the relative content-addressed path (e.g.,
-    /// `blobs/d/dd4/dd4ce/dd4ce38e...`), consistent with
-    /// `AmazonS3::write_data`. Takes ownership of `data` to match the
-    /// S3 path (move into the put body, no extra copy).
-    ///
-    /// The write is atomic: a crash or power loss either leaves the
-    /// previous blob (usually absent) or the complete new one.
-    pub async fn write_data(&self, hash: &Hash, data: Vec<u8>) -> Result<PathBuf, BluError> {
-        let hash_path = super::path_for(hash)?;
-        let full_path = self.datadir.join(&hash_path);
-        crate::io::atomic_write_async(full_path, data).await?;
-        Ok(hash_path)
-    }
-
-    /// Check if a blob exists at the given relative path.
-    ///
-    /// The path should be a relative content-addressed path. The backend
-    /// prepends `self.datadir` to resolve the full filesystem path.
-    pub async fn exists(&self, path: &Path) -> Result<bool, BluError> {
+    async fn exists_once(&self, path: &Path) -> Result<bool, BluError> {
+        self.stat_calls.fetch_add(1, Ordering::Relaxed);
         let full_path = self.datadir.join(path);
         Ok(tokio::fs::try_exists(&full_path).await?)
     }
 
-    /// Delete a blob at the given relative path.
-    ///
-    /// The path should be a relative content-addressed path. The backend
-    /// prepends `self.datadir` to resolve the full filesystem path.
-    pub async fn delete(&self, path: &Path) -> Result<(), BluError> {
+    async fn delete_once(&self, path: &Path) -> Result<(), BluError> {
         let full_path = self.datadir.join(path);
         tokio::fs::remove_file(&full_path).await?;
         Ok(())
     }
 
-    /// Write data to a known path in the backend (not hash-derived).
-    ///
-    /// Parent directories are created when missing. The write is atomic,
-    /// so an interrupted write never leaves a truncated file at `path`.
-    pub async fn write_to_path(&self, path: &Path, data: &[u8]) -> Result<(), BluError> {
+    async fn read_from_path_once(&self, path: &Path) -> Result<Vec<u8>, BluError> {
         let full_path = self.datadir.join(path);
-        crate::io::atomic_write_async(full_path, data.to_vec()).await?;
-        Ok(())
+        Ok(tokio::fs::read(&full_path).await?)
     }
 
-    /// Read data from a known path in the backend (not hash-derived).
-    pub async fn read_from_path(&self, path: &Path) -> Result<Vec<u8>, BluError> {
-        let full_path = self.datadir.join(path);
-        let data = tokio::fs::read(&full_path).await?;
-        Ok(data)
-    }
-
-    /// List relative paths of content-addressed blob files under datadir.
-    ///
-    /// Walks only the `blobs/` subtree, so catalog material (`indexes/`,
-    /// `keys/`) is never listed. Missing datadir or `blobs/` dir yields
-    /// an empty list (not an error). Dot-prefixed entries are skipped so
-    /// a `.blu-tmp-*` file left behind by a hard power-off is not
-    /// mistaken for a blob.
-    pub async fn list_blob_paths(&self) -> Result<Vec<PathBuf>, BluError> {
+    async fn list_blob_paths_once(&self) -> Result<Vec<PathBuf>, BluError> {
         let datadir = self.datadir.clone();
         tokio::task::spawn_blocking(move || list_blob_paths_sync(&datadir))
             .await
             .map_err(|e| BluError::Internal(format!("list_blob_paths join: {}", e)))?
     }
 
-    /// Local files are always immediately available.
-    pub async fn stat_object(&self, path: &Path) -> Result<super::ObjectStat, BluError> {
+    async fn stat_object_once(&self, path: &Path) -> Result<super::ObjectStat, BluError> {
+        self.stat_calls.fetch_add(1, Ordering::Relaxed);
         let full_path = self.datadir.join(path);
         let meta = tokio::fs::metadata(&full_path).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -165,23 +318,6 @@ impl Local {
             restore_header: None,
             content_length: Some(meta.len()),
         })
-    }
-
-    /// No-op: local objects are never archived.
-    pub async fn restore_object(
-        &self,
-        _path: &Path,
-        _prior: Option<&super::ObjectStat>,
-        _opts: &super::RestoreOptions,
-    ) -> Result<(), BluError> {
-        Ok(())
-    }
-
-    /// No bucket configuration exists for local backends.
-    pub async fn intelligent_tiering_summary(
-        &self,
-    ) -> Result<Option<super::ItConfigSummary>, BluError> {
-        Ok(None)
     }
 }
 
@@ -239,7 +375,9 @@ fn list_blob_paths_sync(datadir: &Path) -> Result<Vec<PathBuf>, BluError> {
 mod test {
     use super::Local;
     use crate::hash::{multihash, Hash};
+    use crate::storage::{BackendKind, TransportConfig};
     use std::path::Path;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     /// Panic if any atomic-write temp file survived in `dir`.
@@ -306,5 +444,71 @@ mod test {
         std::fs::write(shard.join(".blu-tmp-leftover"), b"partial").unwrap();
 
         assert_eq!(backend.list_blob_paths().await.unwrap(), vec![rel]);
+    }
+
+    /// `exists` and `stat_object` each bump the shared probe counter,
+    /// including through a clone.
+    #[tokio::test]
+    async fn stat_calls_counts_exists_and_stat_object() {
+        let dir = tempdir().unwrap();
+        let backend = Local::new(dir.path());
+        let hash = Hash::from(multihash(b"counted").to_bytes());
+        let rel = backend
+            .write_data(&hash, b"counted".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(backend.stat_calls(), 0);
+
+        let clone = backend.clone();
+        assert!(clone.exists(&rel).await.unwrap());
+        let _ = backend.stat_object(&rel).await.unwrap();
+        assert_eq!(backend.stat_calls(), 2);
+        assert_eq!(clone.stat_calls(), 2);
+    }
+
+    /// A configured concurrency budget must reach the backend and a
+    /// missing local file must fail on the first attempt (no retries).
+    #[tokio::test]
+    async fn with_transport_applies_budget_and_does_not_retry_io() {
+        let dir = tempdir().unwrap();
+        let mut config = TransportConfig::default().with_concurrency(2);
+        config.retry_base_delay = Duration::ZERO;
+        // Generous attempt budget: the point is that local faults stop on
+        // the first try regardless.
+        config.max_attempts = 5;
+        let local = Local::with_transport(dir.path(), config);
+        let backend = BackendKind::Local(local.clone());
+
+        assert_eq!(backend.concurrency(), 2);
+
+        let err = backend
+            .read_data(Path::new("blobs/no/such/blob"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::error::BluError::Io(_)), "{err:?}");
+        // A read is not a metadata probe.
+        assert_eq!(local.stat_calls(), 0);
+
+        // A missing probe is `StorageFileNotFound`, so one attempt is all
+        // that happened even though five were allowed.
+        let err = backend
+            .stat_object(Path::new("blobs/no/such/blob"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::BluError::StorageFileNotFound { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            local.stat_calls(),
+            1,
+            "a missing local probe must not be retried"
+        );
+
+        assert!(!backend
+            .exists(Path::new("blobs/no/such/blob"))
+            .await
+            .unwrap());
+        assert_eq!(local.stat_calls(), 2);
     }
 }

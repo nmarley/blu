@@ -1,7 +1,7 @@
 //! Helper functions for CLI commands.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::agent::AgentClient;
 use crate::cli::passphrase;
@@ -9,10 +9,14 @@ use crate::config::{self, Config};
 use crate::dek_provider::DekProvider;
 use crate::error::{BluError, Result};
 use crate::keys;
+use crate::storage::{BackendKind, TransportConfig};
 
 /// Global flag for --no-passphrase option.
 /// Set by the main binary before calling CLI commands.
 static NO_PASSPHRASE: AtomicBool = AtomicBool::new(false);
+
+/// Global `--jobs` override, or 0 when unset.
+static JOBS: AtomicUsize = AtomicUsize::new(0);
 
 /// Set the global no-passphrase flag.
 pub fn set_no_passphrase(value: bool) {
@@ -22,6 +26,44 @@ pub fn set_no_passphrase(value: bool) {
 /// Get the global no-passphrase flag.
 pub fn get_no_passphrase() -> bool {
     NO_PASSPHRASE.load(Ordering::SeqCst)
+}
+
+/// Record the global `--jobs` override.
+///
+/// Stored once at startup so every backend construction in the command
+/// picks up the same concurrency budget.
+pub fn set_jobs(jobs: Option<usize>) {
+    JOBS.store(jobs.unwrap_or(0), Ordering::SeqCst);
+}
+
+/// The global `--jobs` override, if one was given.
+pub fn get_jobs() -> Option<usize> {
+    match JOBS.load(Ordering::SeqCst) {
+        0 => None,
+        jobs => Some(jobs),
+    }
+}
+
+/// Transport policy for backend construction.
+///
+/// The defaults apply when `--jobs` was not given; an override sets only
+/// the concurrency budget.
+pub fn transport_config() -> TransportConfig {
+    match get_jobs() {
+        Some(jobs) => TransportConfig::default().with_concurrency(jobs),
+        None => TransportConfig::default(),
+    }
+}
+
+/// Initialize the named backend (or the config default) with the global
+/// transport policy.
+///
+/// Every command that touches a backend goes through this seam so
+/// `--jobs` takes effect everywhere.
+pub async fn init_backend(cfg: &Config, name: Option<&str>) -> Result<BackendKind> {
+    let resolved = name.unwrap_or(&cfg.default_backend);
+    cfg.init_named_backend_with(resolved, transport_config())
+        .await
 }
 
 /// Options for loading the encryption context.
@@ -188,7 +230,7 @@ pub async fn push_indexes_or_fail(
     let backend = match backend {
         Some(b) => b,
         None => {
-            owned = cfg.init_named_backend(resolved_name).await?;
+            owned = init_backend(cfg, Some(resolved_name)).await?;
             &owned
         }
     };

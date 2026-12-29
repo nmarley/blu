@@ -11,7 +11,7 @@ use crate::dek_provider::DekProvider;
 use crate::error::{BluError, Result as BluResult};
 use crate::index_merge::{merge_blob_index, merge_plain_index, merge_tag_index, PathConflict};
 use crate::io::EncryptedSerializable;
-use crate::storage::{AmazonS3, BackendKind, Local};
+use crate::storage::{AmazonS3, BackendKind, Local, TransportConfig};
 use crate::tag::{TagIndex, TAG_INDEX_FILENAME};
 
 fn sha256_digest(data: &[u8]) -> [u8; 32] {
@@ -400,33 +400,63 @@ impl Config {
     write_index!(write_plain_index, PlainIndex, plain_index_filename);
 
     /// Construct a [`BackendKind`] from a [`BackendConfig`](backend::BackendConfig).
-    async fn build_backend(cfg: &backend::BackendConfig) -> Result<BackendKind, BluError> {
+    async fn build_backend(
+        cfg: &backend::BackendConfig,
+        transport: TransportConfig,
+    ) -> Result<BackendKind, BluError> {
         match cfg {
-            backend::BackendConfig::Local(ref local_backend) => {
-                Ok(BackendKind::Local(Local::new(&local_backend.path)))
-            }
+            backend::BackendConfig::Local(ref local_backend) => Ok(BackendKind::Local(
+                Local::with_transport(&local_backend.path, transport),
+            )),
             backend::BackendConfig::AmazonS3(ref s3_backend) => Ok(BackendKind::AmazonS3(
-                AmazonS3::new(
+                AmazonS3::with_transport(
                     &s3_backend.bucket,
                     s3_backend.prefix.as_deref(),
                     s3_backend.region.as_deref(),
+                    transport,
                 )
                 .await,
             )),
         }
     }
 
-    /// Initializes the default storage backend.
+    /// Initializes the default storage backend with the default policy.
     pub async fn init_storage_backend(&self) -> Result<BackendKind, BluError> {
-        self.init_named_backend(&self.default_backend).await
+        self.init_storage_backend_with(TransportConfig::default())
+            .await
     }
 
-    /// Initializes a storage backend by name.
+    /// Initializes the default storage backend with an explicit transport
+    /// policy (concurrency budget and retry settings).
+    pub async fn init_storage_backend_with(
+        &self,
+        transport: TransportConfig,
+    ) -> Result<BackendKind, BluError> {
+        self.init_named_backend_with(&self.default_backend, transport)
+            .await
+    }
+
+    /// Initializes a storage backend by name with the default policy.
     pub async fn init_named_backend(&self, name: &str) -> Result<BackendKind, BluError> {
+        self.init_named_backend_with(name, TransportConfig::default())
+            .await
+    }
+
+    /// Initializes a storage backend by name with an explicit transport
+    /// policy.
+    ///
+    /// Keeping the policy a parameter (rather than reading a global)
+    /// leaves `Config` pure; the CLI resolves `--jobs` once and passes it
+    /// down.
+    pub async fn init_named_backend_with(
+        &self,
+        name: &str,
+        transport: TransportConfig,
+    ) -> Result<BackendKind, BluError> {
         let cfg = self.backends.get(name).ok_or_else(|| {
             BluError::InvalidConfig(format!("backend \"{}\" not found in config", name))
         })?;
-        Self::build_backend(cfg).await
+        Self::build_backend(cfg, transport).await
     }
 
     /// Remote path for the plain index file in the backend.
@@ -812,28 +842,37 @@ impl Config {
 
         // Digests differ: compare catalog content so we can distinguish
         // unpublished local work from a remote advance. Ciphertext drift
-        // alone (re-encrypt on merge) is not ahead/behind.
+        // alone (re-encrypt on merge) is not ahead/behind. The remote
+        // ciphertext was already fetched above, so decoding it here costs
+        // no extra HEAD or GET per index.
         let local_plain = self.load_plain_index_or_default(keys);
         let local_blob = self.load_blob_index_or_default(keys);
         let local_tag = self.load_tag_index_or_default(keys);
 
-        let remote_plain =
-            Self::read_remote_index::<PlainIndex>(backend, &remote_plain_path, keys).await?;
-        let remote_blob =
-            Self::read_remote_index::<BlobIndex>(backend, &remote_blob_path, keys).await?;
-        let remote_tag =
-            Self::read_remote_index::<TagIndex>(backend, &remote_tag_path, keys).await?;
-
         let mut local_only = false;
         let mut remote_only = false;
 
-        let remote_plain = remote_plain
-            .map(|(idx, _)| idx)
-            .unwrap_or_else(PlainIndex::new_empty);
-        let remote_blob = remote_blob
-            .map(|(idx, _)| idx)
-            .unwrap_or_else(BlobIndex::new);
-        let remote_tag = remote_tag.map(|(idx, _)| idx).unwrap_or_else(TagIndex::new);
+        let remote_plain = Self::decode_remote_index::<PlainIndex>(
+            remote_plain_bytes.as_deref(),
+            &remote_plain_path,
+            keys,
+        )?
+        .0
+        .unwrap_or_else(PlainIndex::new_empty);
+        let remote_blob = Self::decode_remote_index::<BlobIndex>(
+            remote_blob_bytes.as_deref(),
+            &remote_blob_path,
+            keys,
+        )?
+        .0
+        .unwrap_or_else(BlobIndex::new);
+        let remote_tag = Self::decode_remote_index::<TagIndex>(
+            remote_tag_bytes.as_deref(),
+            &remote_tag_path,
+            keys,
+        )?
+        .0
+        .unwrap_or_else(TagIndex::new);
 
         let local_files: std::collections::HashSet<_> =
             local_plain.files_map_ref().keys().cloned().collect();
@@ -919,23 +958,6 @@ impl Config {
                 Ok(&sha256_digest(&data) == want)
             }
         }
-    }
-
-    async fn read_remote_index<T: EncryptedSerializable>(
-        backend: &BackendKind,
-        remote_path: &Path,
-        keys: &DekProvider,
-    ) -> Result<Option<(T, [u8; 32])>, BluError> {
-        if !backend.exists(remote_path).await? {
-            return Ok(None);
-        }
-        let data = backend.read_from_path(remote_path).await?;
-        let digest = sha256_digest(&data);
-        let idx = T::read(&data[..], keys).map_err(|e| BluError::IndexLoadFailed {
-            path: remote_path.to_path_buf(),
-            reason: e.to_string(),
-        })?;
-        Ok(Some((idx, digest)))
     }
 
     /// Pull a single file from the backend if it exists remotely.

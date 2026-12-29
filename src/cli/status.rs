@@ -201,7 +201,7 @@ async fn remote_catalog_state(
     cfg: &Config,
     keys: &crate::dek_provider::DekProvider,
 ) -> RemoteStateLine {
-    match cfg.init_storage_backend().await {
+    match crate::cli::helpers::init_backend(cfg, None).await {
         Ok(backend) => match cfg.catalog_remote_state(&backend, keys).await {
             Ok(state) => RemoteStateLine::Ok(state),
             Err(e) => RemoteStateLine::Error(e.to_string()),

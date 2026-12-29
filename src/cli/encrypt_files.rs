@@ -2,7 +2,7 @@ use itertools::Itertools;
 
 use crate::blob::BlobBuffer;
 use crate::cli::clapargs::EncryptFilesArgs;
-use crate::cli::helpers::{load_config_and_keys, push_indexes_or_fail, LoadOptions};
+use crate::cli::helpers::{init_backend, load_config_and_keys, push_indexes_or_fail, LoadOptions};
 use crate::error::BluError;
 use crate::hash::{self, Hash};
 
@@ -24,7 +24,7 @@ pub async fn encrypt_files(args: EncryptFilesArgs) -> Result<(), BluError> {
         blob_index.count_blob_files()
     );
 
-    let backend = cfg.init_storage_backend().await?;
+    let backend = init_backend(&cfg, None).await?;
     let mut blob_buf = BlobBuffer::new(&backend, keys.clone());
 
     // need some kind of selection mechanism here -- which files to encrypt?

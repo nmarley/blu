@@ -38,6 +38,7 @@ pub use backend_cmd::backend;
 pub use backup::backup;
 pub use defrag_blobs::defrag_blobs;
 pub use doctor::doctor;
+pub use doctor::{diagnose, diagnose_with_transport, CheckResult, CheckStatus, DoctorReport};
 pub use encrypt_files::encrypt_files;
 pub use identity_cmd::identity;
 pub use identity_cmd::{global_identity_age_path, load_global_identity, IdentityMeta};

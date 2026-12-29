@@ -1,0 +1,963 @@
+//! Mock S3 server and transport-level tests for the S3 backend.
+//!
+//! The mock speaks just enough of the S3 HTTP/XML surface for this
+//! backend: GET (with `Range`), PUT, HEAD, DELETE, ListObjectsV2,
+//! RestoreObject, and the Intelligent-Tiering configuration listing.
+//! Faults and latency are injectable, and the mock client disables SDK
+//! retries so the blu transport layer is what gets exercised.
+//!
+//! `s3.rs` keeps the pure unit tests (error formatting, timeout/stall
+//! config, availability classification, restore-request shape) and the
+//! live-bucket smoke tests.
+
+use super::*;
+use crate::hash::multihash;
+
+use axum::body::Body;
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+/// One stored object plus the metadata HeadObject would report.
+#[derive(Clone, Default)]
+struct MockObject {
+    data: Vec<u8>,
+    storage_class: Option<String>,
+    archive_status: Option<String>,
+    restore_header: Option<String>,
+}
+
+#[derive(Default)]
+struct MockInner {
+    objects: Mutex<HashMap<String, MockObject>>,
+    /// `"METHOD key"` -> remaining injected 503s.
+    faults: Mutex<HashMap<String, usize>>,
+    /// `"METHOD key"` -> requests observed.
+    attempts: Mutex<HashMap<String, usize>>,
+    /// `"METHOD key"` -> permanent error (status, code).
+    overrides: Mutex<HashMap<String, (StatusCode, String)>>,
+    latency: Mutex<Duration>,
+    inflight: AtomicUsize,
+    peak_inflight: AtomicUsize,
+}
+
+impl MockInner {
+    fn inject_fault(&self, method: &str, key: &str, count: usize) {
+        self.faults
+            .lock()
+            .unwrap()
+            .insert(format!("{method} {key}"), count);
+    }
+
+    fn set_error(&self, method: &str, key: &str, status: StatusCode, code: &str) {
+        self.overrides
+            .lock()
+            .unwrap()
+            .insert(format!("{method} {key}"), (status, code.to_string()));
+    }
+
+    fn set_latency(&self, latency: Duration) {
+        *self.latency.lock().unwrap() = latency;
+    }
+
+    fn attempts(&self, method: &str, key: &str) -> usize {
+        *self
+            .attempts
+            .lock()
+            .unwrap()
+            .get(&format!("{method} {key}"))
+            .unwrap_or(&0)
+    }
+
+    fn peak_inflight(&self) -> usize {
+        self.peak_inflight.load(Ordering::SeqCst)
+    }
+
+    fn put(&self, key: &str, object: MockObject) {
+        self.objects.lock().unwrap().insert(key.to_string(), object);
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.objects.lock().unwrap().contains_key(key)
+    }
+
+    fn get(&self, key: &str) -> Option<MockObject> {
+        self.objects.lock().unwrap().get(key).cloned()
+    }
+
+    fn record_attempt(&self, method: &str, key: &str) {
+        let mut map = self.attempts.lock().unwrap();
+        *map.entry(format!("{method} {key}")).or_insert(0) += 1;
+    }
+
+    fn take_fault(&self, method: &str, key: &str) -> bool {
+        let mut faults = self.faults.lock().unwrap();
+        match faults.get_mut(&format!("{method} {key}")) {
+            Some(remaining) if *remaining > 0 => {
+                *remaining -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn reject(&self, method: &str, key: &str) -> Option<Response> {
+        let override_error = self
+            .overrides
+            .lock()
+            .unwrap()
+            .get(&format!("{method} {key}"))
+            .cloned();
+        if let Some((status, code)) = override_error {
+            return Some(s3_error(status, &code, "injected permanent failure"));
+        }
+        if self.take_fault(method, key) {
+            return Some(s3_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SlowDown",
+                "injected transient failure",
+            ));
+        }
+        None
+    }
+
+    async fn sleep_latency(&self) {
+        let latency = *self.latency.lock().unwrap();
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
+    }
+}
+
+/// Counts a request as in flight for the high-water mark.
+struct InflightGuard(Arc<MockInner>);
+
+impl InflightGuard {
+    fn new(inner: &Arc<MockInner>) -> Self {
+        let now = inner.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        inner.peak_inflight.fetch_max(now, Ordering::SeqCst);
+        Self(Arc::clone(inner))
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn s3_error(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <Error><Code>{code}</Code><Message>{message}</Message></Error>"
+    );
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        "application/xml".parse().expect("static header value"),
+    );
+    resp
+}
+
+fn xml_ok(body: String) -> Response {
+    let mut resp = Response::new(Body::from(body));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        "application/xml".parse().expect("static header value"),
+    );
+    resp
+}
+
+/// Parse an inclusive `bytes=start-end` range request.
+fn parse_range(value: &str) -> Option<(u64, u64)> {
+    let spec = value.strip_prefix("bytes=")?;
+    let (start, end) = spec.split_once('-')?;
+    Some((start.parse().ok()?, end.parse().ok()?))
+}
+
+async fn bucket_get(
+    State(state): State<Arc<MockInner>>,
+    UrlPath(_bucket): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let _guard = InflightGuard::new(&state);
+    state.sleep_latency().await;
+    if query.contains_key("intelligent-tiering") {
+        state.record_attempt("GET-IT", "");
+        if let Some(resp) = state.reject("GET-IT", "") {
+            return resp;
+        }
+        // The SDK deserializer insists on the model-shaped root
+        // element name, not the `...Result` element the real
+        // service emits.
+        return xml_ok(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <ListBucketIntelligentTieringConfigurationsOutput>\
+             <IsTruncated>false</IsTruncated>\
+             <IntelligentTieringConfiguration>\
+             <Id>blu-blobs-deep-archive</Id>\
+             <Status>Enabled</Status>\
+             <Tiering><Days>365</Days>\
+             <AccessTier>DEEP_ARCHIVE_ACCESS</AccessTier></Tiering>\
+             </IntelligentTieringConfiguration>\
+             </ListBucketIntelligentTieringConfigurationsOutput>"
+                .to_string(),
+        );
+    }
+
+    state.record_attempt("LIST", "");
+    if let Some(resp) = state.reject("LIST", "") {
+        return resp;
+    }
+    let prefix = query.get("prefix").cloned().unwrap_or_default();
+    let objects = state.objects.lock().unwrap();
+    let mut keys: Vec<&String> = objects.keys().filter(|k| k.starts_with(&prefix)).collect();
+    keys.sort();
+    let mut contents = String::new();
+    for key in &keys {
+        let object = &objects[*key];
+        contents.push_str(&format!(
+            "<Contents><Key>{}</Key><Size>{}</Size>\
+             <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+             <ETag>\"mock\"</ETag><StorageClass>STANDARD</StorageClass></Contents>",
+            key,
+            object.data.len()
+        ));
+    }
+    xml_ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ListBucketResult><Name>blu-test</Name><Prefix>{prefix}</Prefix>\
+         <KeyCount>{}</KeyCount><MaxKeys>1000</MaxKeys>\
+         <IsTruncated>false</IsTruncated>{contents}</ListBucketResult>",
+        keys.len()
+    ))
+}
+
+async fn get_object(
+    State(state): State<Arc<MockInner>>,
+    UrlPath((_bucket, key)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let _guard = InflightGuard::new(&state);
+    state.sleep_latency().await;
+    state.record_attempt("GET", &key);
+    if let Some(resp) = state.reject("GET", &key) {
+        return resp;
+    }
+    let Some(object) = state.get(&key) else {
+        return s3_error(
+            StatusCode::NOT_FOUND,
+            "NoSuchKey",
+            "The specified key does not exist.",
+        );
+    };
+
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_range);
+    match range {
+        Some((start, end)) => {
+            let total = object.data.len() as u64;
+            let start = start.min(total);
+            let stop = (end + 1).min(total).max(start);
+            let slice = object.data[start as usize..stop as usize].to_vec();
+            let mut resp = Response::new(Body::from(slice));
+            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            resp.headers_mut().insert(
+                header::CONTENT_RANGE,
+                format!("bytes {}-{}/{}", start, stop.saturating_sub(1), total)
+                    .parse()
+                    .expect("valid content range"),
+            );
+            resp
+        }
+        None => Response::new(Body::from(object.data)),
+    }
+}
+
+async fn head_object(
+    State(state): State<Arc<MockInner>>,
+    UrlPath((_bucket, key)): UrlPath<(String, String)>,
+) -> Response {
+    let _guard = InflightGuard::new(&state);
+    state.sleep_latency().await;
+    state.record_attempt("HEAD", &key);
+    if let Some(resp) = state.reject("HEAD", &key) {
+        return resp;
+    }
+    let Some(object) = state.get(&key) else {
+        return s3_error(StatusCode::NOT_FOUND, "NotFound", "Not Found");
+    };
+
+    let mut resp = Response::new(Body::empty());
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_LENGTH,
+        object
+            .data
+            .len()
+            .to_string()
+            .parse()
+            .expect("valid content length"),
+    );
+    if let Some(class) = &object.storage_class {
+        headers.insert(
+            "x-amz-storage-class",
+            class.parse().expect("valid storage class header"),
+        );
+    }
+    if let Some(status) = &object.archive_status {
+        headers.insert(
+            "x-amz-archive-status",
+            status.parse().expect("valid archive status header"),
+        );
+    }
+    if let Some(restore) = &object.restore_header {
+        headers.insert(
+            "x-amz-restore",
+            restore.parse().expect("valid restore header"),
+        );
+    }
+    resp
+}
+
+async fn put_object(
+    State(state): State<Arc<MockInner>>,
+    UrlPath((_bucket, key)): UrlPath<(String, String)>,
+    body: Body,
+) -> Response {
+    let _guard = InflightGuard::new(&state);
+    state.sleep_latency().await;
+    state.record_attempt("PUT", &key);
+    if let Some(resp) = state.reject("PUT", &key) {
+        return resp;
+    }
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect("request body");
+    state.put(
+        &key,
+        MockObject {
+            data: bytes.to_vec(),
+            ..MockObject::default()
+        },
+    );
+    let mut resp = Response::new(Body::empty());
+    resp.headers_mut().insert(
+        header::ETAG,
+        "\"mock-etag\"".parse().expect("valid etag header"),
+    );
+    resp
+}
+
+async fn delete_object(
+    State(state): State<Arc<MockInner>>,
+    UrlPath((_bucket, key)): UrlPath<(String, String)>,
+) -> Response {
+    let _guard = InflightGuard::new(&state);
+    state.sleep_latency().await;
+    state.record_attempt("DELETE", &key);
+    if let Some(resp) = state.reject("DELETE", &key) {
+        return resp;
+    }
+    state.objects.lock().unwrap().remove(&key);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn restore_object(
+    State(state): State<Arc<MockInner>>,
+    UrlPath((_bucket, key)): UrlPath<(String, String)>,
+) -> Response {
+    let _guard = InflightGuard::new(&state);
+    state.sleep_latency().await;
+    state.record_attempt("POST", &key);
+    if let Some(resp) = state.reject("POST", &key) {
+        return resp;
+    }
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// Running mock server plus its shared state.
+struct MockS3 {
+    inner: Arc<MockInner>,
+    addr: std::net::SocketAddr,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl MockS3 {
+    async fn start() -> Self {
+        let inner = Arc::new(MockInner::default());
+        let app = Router::new()
+            .route("/{bucket}", get(bucket_get))
+            // The SDK requests bucket-level operations with a
+            // trailing slash (`/bucket/?list-type=2`).
+            .route("/{bucket}/", get(bucket_get))
+            .route(
+                "/{bucket}/{*key}",
+                get(get_object)
+                    .head(head_object)
+                    .put(put_object)
+                    .delete(delete_object)
+                    .post(restore_object),
+            )
+            .with_state(Arc::clone(&inner));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let task =
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("mock serve") });
+        Self {
+            inner,
+            addr,
+            _task: task,
+        }
+    }
+
+    /// A backend wired to this server with the given policy.
+    fn backend(&self, config: TransportConfig) -> AmazonS3 {
+        use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+
+        let sdk_config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
+            .region(Region::new("us-east-1"))
+            .endpoint_url(format!("http://{}", self.addr))
+            .force_path_style(true)
+            // SDK retries off: the blu transport must be what
+            // retries, so attempt counts are ours to assert.
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+            .timeout_config(TimeoutConfig::disabled())
+            .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
+            .build();
+        let client = aws_sdk_s3::Client::from_conf(sdk_config);
+        AmazonS3::from_client("blu-test", None, client, Transport::new(config))
+    }
+
+    fn put(&self, key: &str, object: MockObject) {
+        self.inner.put(key, object);
+    }
+}
+
+/// Transport policy for mock tests: instant retries, generous
+/// metadata cap.
+fn fast_transport(concurrency: usize) -> TransportConfig {
+    let mut config = TransportConfig::default().with_concurrency(concurrency);
+    config.max_attempts = 3;
+    config.retry_base_delay = Duration::ZERO;
+    config.metadata_timeout = Duration::from_secs(10);
+    config
+}
+
+/// A stored object with no archive metadata.
+fn object(data: &[u8]) -> MockObject {
+    MockObject {
+        data: data.to_vec(),
+        ..MockObject::default()
+    }
+}
+
+#[tokio::test]
+async fn mock_read_data_retries_transient_503() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "blobs/6/aaa/aaabb/target";
+    server.put(key, object(b"hello from mock s3"));
+    server.inner.inject_fault("GET", key, 1);
+
+    let data = backend.read_data(Path::new(key)).await.unwrap();
+    assert_eq!(data, b"hello from mock s3");
+    assert_eq!(server.inner.attempts("GET", key), 2);
+}
+
+#[tokio::test]
+async fn mock_read_range_retries_transient_503_with_exact_window() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "blobs/6/aaa/aaabb/ranged";
+    let payload: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+    server.put(key, object(&payload));
+    server.inner.inject_fault("GET", key, 1);
+
+    let window = backend.read_range(Path::new(key), 100, 200).await.unwrap();
+    assert_eq!(window, &payload[100..200]);
+    assert_eq!(server.inner.attempts("GET", key), 2);
+
+    // An empty window never reaches the server at all.
+    let empty = backend.read_range(Path::new(key), 10, 10).await.unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(server.inner.attempts("GET", key), 2);
+}
+
+#[tokio::test]
+async fn mock_read_from_path_retries_transient_503() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "indexes/index.dat";
+    server.put(key, object(b"catalog ciphertext"));
+    server.inner.inject_fault("GET", key, 1);
+
+    let data = backend.read_from_path(Path::new(key)).await.unwrap();
+    assert_eq!(data, b"catalog ciphertext");
+    assert_eq!(server.inner.attempts("GET", key), 2);
+}
+
+#[tokio::test]
+async fn mock_write_data_retries_and_uploads_exact_bytes() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let payload = b"sealed blob bytes for upload".to_vec();
+    let hash = Hash::from(multihash(&payload).to_bytes());
+    let expected_path = super::super::path_for(&hash).unwrap();
+    let key = expected_path.to_string_lossy().to_string();
+    server.inner.inject_fault("PUT", &key, 1);
+
+    let written = backend.write_data(&hash, payload.clone()).await.unwrap();
+    assert_eq!(written, expected_path);
+    assert_eq!(server.inner.attempts("PUT", &key), 2);
+    let stored = server.inner.get(&key).expect("object stored");
+    assert_eq!(stored.data, payload);
+}
+
+#[tokio::test]
+async fn mock_write_to_path_retries_and_uploads_exact_bytes() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "indexes/blob_index.dat";
+    let payload = b"blob index ciphertext".to_vec();
+    server.inner.inject_fault("PUT", key, 1);
+
+    backend
+        .write_to_path(Path::new(key), &payload)
+        .await
+        .unwrap();
+    assert_eq!(server.inner.attempts("PUT", key), 2);
+    assert_eq!(server.inner.get(key).expect("object stored").data, payload);
+}
+
+#[tokio::test]
+async fn mock_exists_retries_transient_503() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "blobs/6/aaa/aaabb/present";
+    server.put(key, object(b"present"));
+    server.inner.inject_fault("HEAD", key, 1);
+
+    assert!(backend.exists(Path::new(key)).await.unwrap());
+    assert_eq!(server.inner.attempts("HEAD", key), 2);
+}
+
+#[tokio::test]
+async fn mock_stat_object_retries_transient_503() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "blobs/6/aaa/aaabb/cold";
+    server.put(
+        key,
+        MockObject {
+            data: b"cold".to_vec(),
+            storage_class: Some("INTELLIGENT_TIERING".to_string()),
+            archive_status: Some("ARCHIVE_ACCESS".to_string()),
+            restore_header: None,
+        },
+    );
+    server.inner.inject_fault("HEAD", key, 1);
+
+    let stat = backend.stat_object(Path::new(key)).await.unwrap();
+    assert_eq!(stat.availability, ObjectAvailability::Archived);
+    assert_eq!(stat.storage_class.as_deref(), Some("INTELLIGENT_TIERING"));
+    assert_eq!(stat.content_length, Some(4));
+    assert_eq!(server.inner.attempts("HEAD", key), 2);
+}
+
+#[tokio::test]
+async fn mock_delete_retries_transient_503() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "blobs/6/aaa/aaabb/doomed";
+    server.put(key, object(b"delete me"));
+    server.inner.inject_fault("DELETE", key, 1);
+
+    backend.delete(Path::new(key)).await.unwrap();
+    assert!(!server.inner.has(key), "object must be gone");
+    assert_eq!(server.inner.attempts("DELETE", key), 2);
+}
+
+#[tokio::test]
+async fn mock_list_blob_paths_retries_transient_503() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    server.put("blobs/6/aaa/aaabb/one", object(b"one"));
+    server.put("blobs/6/ccc/cccdd/two", object(b"two"));
+    server.put("indexes/index.dat", object(b"not a blob"));
+    server.inner.inject_fault("LIST", "", 1);
+
+    let paths = backend.list_blob_paths().await.unwrap();
+    assert_eq!(
+        paths,
+        vec![
+            PathBuf::from("blobs/6/aaa/aaabb/one"),
+            PathBuf::from("blobs/6/ccc/cccdd/two"),
+        ]
+    );
+    assert_eq!(server.inner.attempts("LIST", ""), 2);
+}
+
+#[tokio::test]
+async fn mock_restore_object_retries_transient_503() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "blobs/6/aaa/aaabb/glacier";
+    server.put(
+        key,
+        MockObject {
+            data: b"archived".to_vec(),
+            storage_class: Some("GLACIER".to_string()),
+            ..MockObject::default()
+        },
+    );
+    let stat = backend.stat_object(Path::new(key)).await.unwrap();
+    assert_eq!(stat.availability, ObjectAvailability::Archived);
+    server.inner.inject_fault("POST", key, 1);
+
+    backend
+        .restore_object(Path::new(key), Some(&stat), &RestoreOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(server.inner.attempts("POST", key), 2);
+}
+
+#[tokio::test]
+async fn mock_intelligent_tiering_summary_retries_transient_503() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    server.inner.inject_fault("GET-IT", "", 1);
+
+    let summary = backend.intelligent_tiering_summary().await.unwrap();
+    let summary = summary.expect("mock returns a configuration");
+    assert_eq!(summary.ids, vec!["blu-blobs-deep-archive".to_string()]);
+    assert!(summary.deep_archive_enabled);
+    assert_eq!(server.inner.attempts("GET-IT", ""), 2);
+}
+
+#[tokio::test]
+async fn mock_missing_object_fails_fast_without_retry() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "blobs/6/aaa/aaabb/gone";
+    server
+        .inner
+        .set_error("GET", key, StatusCode::NOT_FOUND, "NoSuchKey");
+
+    let err = backend.read_data(Path::new(key)).await.unwrap_err();
+    assert!(
+        matches!(err, BluError::StorageFileNotFound { .. }),
+        "expected StorageFileNotFound, got {err:?}"
+    );
+    assert_eq!(
+        server.inner.attempts("GET", key),
+        1,
+        "a missing object must never retry"
+    );
+}
+
+/// A HEAD 404 is a normal "absent" answer, not an error and not
+/// something to retry.
+#[tokio::test]
+async fn mock_missing_head_reports_absent_without_retry() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "blobs/6/aaa/aaabb/never-stored";
+
+    assert!(!backend.exists(Path::new(key)).await.unwrap());
+    assert_eq!(server.inner.attempts("HEAD", key), 1);
+
+    let err = backend.stat_object(Path::new(key)).await.unwrap_err();
+    assert!(
+        matches!(err, BluError::StorageFileNotFound { .. }),
+        "expected StorageFileNotFound, got {err:?}"
+    );
+    assert_eq!(server.inner.attempts("HEAD", key), 2);
+}
+
+#[tokio::test]
+async fn mock_archived_object_maps_to_object_archived() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "blobs/6/aaa/aaabb/deep-archive";
+    server
+        .inner
+        .set_error("GET", key, StatusCode::FORBIDDEN, "InvalidObjectState");
+
+    let err = backend.read_data(Path::new(key)).await.unwrap_err();
+    assert!(
+        matches!(err, BluError::ObjectArchived { .. }),
+        "expected ObjectArchived, got {err:?}"
+    );
+    assert_eq!(server.inner.attempts("GET", key), 1);
+}
+
+#[tokio::test]
+async fn mock_access_denied_fails_fast_with_code_in_message() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "blobs/6/aaa/aaabb/denied";
+    server
+        .inner
+        .set_error("GET", key, StatusCode::FORBIDDEN, "AccessDenied");
+
+    let err = backend.read_data(Path::new(key)).await.unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("AccessDenied"),
+        "service code missing from message: {message}"
+    );
+    assert_eq!(
+        server.inner.attempts("GET", key),
+        1,
+        "a permanent auth error must not retry"
+    );
+}
+
+#[tokio::test]
+async fn mock_concurrency_budget_is_enforced_end_to_end() {
+    for limit in [1usize, 2, 4] {
+        let server = MockS3::start().await;
+        let backend = server.backend(fast_transport(limit));
+        server.inner.set_latency(Duration::from_millis(5));
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..8 {
+            let key = format!("blobs/6/aaa/aaabb/obj-{i}");
+            server.put(&key, object(b"payload"));
+            let backend = backend.clone();
+            tasks.spawn(async move { backend.read_data(Path::new(&key)).await });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            joined.unwrap().unwrap();
+        }
+
+        let peak = server.inner.peak_inflight();
+        assert!(
+            peak <= limit,
+            "peak in-flight {peak} exceeded concurrency limit {limit}"
+        );
+        assert!(peak >= 1, "no request ever reached the mock server");
+    }
+}
+
+/// A `restore_object` call with no prior probe issues a HEAD before
+/// the RestoreObject request. With a single permit that ordering must
+/// not deadlock, so the probe can never be nested inside the permit
+/// that the restore request needs.
+#[tokio::test]
+async fn mock_restore_object_without_prior_does_not_deadlock() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(1));
+    let key = "blobs/6/aaa/aaabb/glacier-no-prior";
+    server.put(
+        key,
+        MockObject {
+            data: b"archived".to_vec(),
+            storage_class: Some("GLACIER".to_string()),
+            ..MockObject::default()
+        },
+    );
+    server.inner.inject_fault("POST", key, 1);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        backend.restore_object(Path::new(key), None, &RestoreOptions::default()),
+    )
+    .await
+    .expect("restore_object must not deadlock at max_concurrency = 1");
+    result.unwrap();
+
+    assert_eq!(server.inner.attempts("HEAD", key), 1);
+    assert_eq!(server.inner.attempts("POST", key), 2);
+}
+
+/// Deterministic low-compressibility bytes, so blobs span real
+/// segments.
+fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 8);
+    let mut state = seed | 1;
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// Every `.blu.part` file still present under `root`.
+fn leftover_parts(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .map(|name| name.to_string_lossy().ends_with(".blu.part"))
+                .unwrap_or(false)
+            {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Multi-blob restore over a slow, flaky S3-shaped link.
+///
+/// Four encrypted v3 blobs are stored in the mock server; every blob's
+/// first GET gets a 503, and every request pays latency. The restore
+/// must still finish with zero failed blobs and byte-exact files,
+/// which is only possible if the transport retries with backoff while
+/// keeping the same bounded concurrency budget.
+#[tokio::test]
+async fn mock_slow_link_restore_end_to_end() {
+    use crate::blob::{BlobBlockLocation, BlobIndex};
+    use crate::block::{ChunkMeta, FileRef, PlainIndex};
+    use crate::compression::compress_with_progress;
+    use crate::dek_provider::{encrypt_envelope_segmented, DekProvider};
+    use crate::io::Position;
+    use crate::keys::kek::Kek;
+    use crate::restore::{execute_restore, plan_restore, RestoreConfig, RestoreEvent};
+
+    let server = MockS3::start().await;
+    let backend = crate::storage::BackendKind::AmazonS3(server.backend(fast_transport(2)));
+    server.inner.set_latency(Duration::from_millis(5));
+
+    let keys = DekProvider::Local {
+        kek: Kek::generate(),
+        kek_version: 0,
+    };
+    let mut plain = PlainIndex::new_empty();
+    let mut blob_index = BlobIndex::new();
+    let mut expected: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut file_hashes = Vec::new();
+    let mut blob_keys = Vec::new();
+
+    for i in 0..4u64 {
+        let content = pseudo_random(0x9000 + i * 2, 6000);
+        let first = content[..2500].to_vec();
+        let second = content[2500..].to_vec();
+        let chunks = [first, second];
+
+        let mut joined = Vec::new();
+        let mut endpoints = Vec::new();
+        for chunk in &chunks {
+            joined.extend_from_slice(chunk);
+            endpoints.push(joined.len());
+        }
+        let (compressed, compressed_ends) = compress_with_progress(&joined, &endpoints).unwrap();
+        let blob = encrypt_envelope_segmented(&compressed, 4096, &keys).unwrap();
+        let blob_hash = Hash::from(multihash(&blob).to_bytes());
+        let blob_path = super::super::path_for(&blob_hash).unwrap();
+        let key = blob_path.to_string_lossy().to_string();
+        server.put(&key, object(&blob));
+        server.inner.inject_fault("GET", &key, 1);
+        blob_keys.push(key);
+
+        let mut offset = 0usize;
+        let mut metas = Vec::new();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let chunk_hash = Hash::from(multihash(chunk).to_bytes());
+            let location = BlobBlockLocation::new_v3(
+                blob_path.clone(),
+                Position {
+                    offset,
+                    size: chunk.len(),
+                },
+                compressed_ends[idx],
+            );
+            blob_index.add_chunk_location(&chunk_hash, &location);
+            metas.push(ChunkMeta::new(chunk));
+            offset += chunk.len();
+        }
+
+        let mut hasher = crate::hash::StreamingHash::new();
+        hasher.update(&content);
+        let file_hash = hasher.finalize();
+        let mut fileref = FileRef::new(metas);
+        let path = PathBuf::from(format!("docs/file-{i}.bin"));
+        fileref.paths.insert(path.clone());
+        plain.files.insert(file_hash.clone(), fileref);
+        file_hashes.push(file_hash);
+        expected.push((path, content));
+    }
+
+    let dest = tempfile::tempdir().unwrap();
+    let plan = plan_restore(
+        &plain,
+        &blob_index,
+        &file_hashes,
+        Some(dest.path()),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let concurrency = backend.concurrency();
+    let mut events = Vec::new();
+    let summary = execute_restore(
+        plan,
+        &backend,
+        &keys,
+        RestoreConfig {
+            max_inflight_blobs: concurrency,
+        },
+        |event| events.push(event),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.files_matched, 4);
+    assert_eq!(summary.files_restored, 4);
+    assert_eq!(summary.files_unavailable, 0);
+    assert_eq!(summary.files_conflicted, 0);
+    assert_eq!(summary.blobs_fetched, 4);
+
+    for (path, content) in &expected {
+        let restored = std::fs::read(dest.path().join(path)).unwrap();
+        assert_eq!(
+            &restored,
+            content,
+            "content mismatch for {}",
+            path.display()
+        );
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, RestoreEvent::BlobRetrying { attempt: 2, .. })),
+        "expected a BlobRetrying event from the transport retry layer"
+    );
+    assert_eq!(leftover_parts(dest.path()), Vec::<PathBuf>::new());
+
+    for key in &blob_keys {
+        assert_eq!(
+            server.inner.attempts("GET", key),
+            2,
+            "each blob should be fetched once, retried once ({key})"
+        );
+    }
+}

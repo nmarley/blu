@@ -32,14 +32,6 @@ pub const BLOB_INDEX_FILENAME: &str = "blob_index.dat";
 /// bump.
 pub const DEFAULT_SEGMENT_SIZE: usize = 524_288;
 
-/// Default cap on concurrent background blob puts.
-///
-/// Encrypt can seal ~64 MiB blobs faster than the network can upload
-/// them. Without a cap, `JoinSet` grows without bound, holding many
-/// full ciphertexts in memory and starving concurrent S3 connections
-/// (live failure mode: hundreds in flight, then `dispatch failure`).
-pub const DEFAULT_MAX_INFLIGHT_UPLOADS: usize = 8;
-
 /// Number of leading bytes to fetch when probing a blob's format
 /// version and (for v3) parsing its header before a prefix range read.
 /// A v3 header is `20 + wrapped_dek_len` bytes; the wrapped DEK is an
@@ -106,8 +98,8 @@ struct UploadOutcome {
 /// Blob uploads are pipelined: when the buffer fills up, the blob is
 /// compressed, encrypted, and handed off to a background upload task.
 /// The buffer resets immediately so the next blob can start filling
-/// while earlier ones are still uploading, up to
-/// [`DEFAULT_MAX_INFLIGHT_UPLOADS`] concurrent puts. Completions are
+/// while earlier ones are still uploading, up to the backend's
+/// concurrency budget ([`BackendKind::concurrency`]). Completions are
 /// polled during [`BlobBuffer::add_chunk`] so backend failures surface
 /// early; the tail is drained in [`BlobBuffer::finalize`].
 // #[derive(Debug)]
@@ -138,7 +130,10 @@ impl BlobBuffer {
         Self::with_capacity(backend, keys, DEFAULT_BLOB_CAPACITY_BYTES)
     }
 
-    /// Create a new BlobBuffer with a specified capacity
+    /// Create a new BlobBuffer with a specified capacity.
+    ///
+    /// Concurrent background puts inherit the backend's concurrency
+    /// budget, so a slow link is never oversubscribed by uploads.
     pub fn with_capacity(backend: &BackendKind, keys: DekProvider, capacity: usize) -> Self {
         Self {
             storage_backend: backend.clone(),
@@ -148,7 +143,7 @@ impl BlobBuffer {
             offset: 0,
             positions: HashMap::new(),
             inflight: JoinSet::new(),
-            max_inflight: DEFAULT_MAX_INFLIGHT_UPLOADS,
+            max_inflight: backend.concurrency(),
             events: None,
         }
     }

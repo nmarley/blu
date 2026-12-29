@@ -20,17 +20,8 @@ use crate::blob::{EncBlobReader, BLOB_CACHE_CAPACITY};
 use crate::config::Config;
 use crate::dek_provider::DekProvider;
 use crate::error::BluError;
-use crate::retry::retry_with_backoff;
 use crate::serve::redb_store::RedbStore;
 use crate::storage::BackendKind;
-
-/// Maximum number of attempts for the startup index pull before
-/// giving up and leaving the daemon in the not-ready (503) state.
-const SYNC_MAX_ATTEMPTS: usize = 5;
-
-/// Base delay for exponential backoff between index-pull retries.
-/// Each successive retry sleeps `base * 2^(attempt-1)`: 1s, 2s, 4s, 8s.
-const SYNC_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Synchronize the local redb store with the backend.
 ///
@@ -73,12 +64,9 @@ pub async fn sync_from_backend(
     let redb_path = cfg.bludir().join("serve.redb");
 
     info!("pulling indexes from backend");
-    retry_with_backoff(
-        || async { cfg.pull_indexes(&backend).await },
-        SYNC_MAX_ATTEMPTS,
-        SYNC_BACKOFF_BASE,
-    )
-    .await?;
+    // Catalog reads retry inside the backend transport, so a startup pull
+    // needs no retry wrapper of its own.
+    cfg.pull_indexes(&backend).await?;
 
     let plain = cfg.load_plain_index(&keys)?;
     let updated_at = plain.updated_at();

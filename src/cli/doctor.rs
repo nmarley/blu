@@ -6,12 +6,12 @@ use crate::agent::AgentClient;
 use crate::blob::{BlobIndex, BLOB_INDEX_FILENAME};
 use crate::block::{PlainIndex, CURRENT_INDEX_VERSION, INDEX_FILENAME};
 use crate::cli::clapargs::DoctorArgs;
-use crate::cli::helpers::{load_config_and_keys, LoadOptions};
+use crate::cli::helpers::{self, load_config_and_keys, LoadOptions};
 use crate::config::Config;
 use crate::dek_provider::DekProvider;
 use crate::error::BluError;
 use crate::keys::kek::KekStore;
-use crate::storage::{BackendKind, ObjectAvailability};
+use crate::storage::{BackendKind, ObjectAvailability, TransportConfig};
 use crate::tag::TAG_INDEX_FILENAME;
 use crate::thaw::{all_indexed_blob_paths, classify_blobs, format_cold_summary, sample_evenly};
 
@@ -105,7 +105,9 @@ impl DoctorReport {
 /// CLI entry point for `blu doctor`.
 pub async fn doctor(_args: DoctorArgs) -> Result<(), BluError> {
     let (cfg, keys) = load_config_and_keys(&LoadOptions::default())?;
-    let report = diagnose(&cfg, &keys).await?;
+    // The CLI path honours `--jobs`; `diagnose` stays on the pure default
+    // policy so tests never depend on process-global state.
+    let report = diagnose_with_transport(&cfg, &keys, helpers::transport_config()).await?;
     report.print();
     if report.has_failures() {
         Err(BluError::Internal(format!(
@@ -120,7 +122,22 @@ pub async fn doctor(_args: DoctorArgs) -> Result<(), BluError> {
 /// Run phase-1 vault health checks without requiring the agent.
 ///
 /// Callers supply an already-loaded config and key provider (agent or local).
+/// Uses the default transport policy; the CLI path passes `--jobs` through
+/// [`diagnose_with_transport`].
 pub async fn diagnose(cfg: &Config, keys: &DekProvider) -> Result<DoctorReport, BluError> {
+    diagnose_with_transport(cfg, keys, TransportConfig::default()).await
+}
+
+/// Run phase-1 vault health checks with an explicit transport policy.
+///
+/// The backend is built once and shared by every check that needs one, so
+/// doctor neither duplicates clients nor overrides the operator's
+/// concurrency budget.
+pub async fn diagnose_with_transport(
+    cfg: &Config,
+    keys: &DekProvider,
+    transport: TransportConfig,
+) -> Result<DoctorReport, BluError> {
     let mut report = DoctorReport::default();
 
     check_config(cfg, &mut report);
@@ -188,24 +205,40 @@ pub async fn diagnose(cfg: &Config, keys: &DekProvider) -> Result<DoctorReport, 
         check_cross_refs(plain, &mut report);
     }
 
+    let backend = cfg.init_storage_backend_with(transport).await;
+    let backend_err = backend
+        .as_ref()
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    let backend_ref: Result<&BackendKind, &str> = match &backend {
+        Ok(b) => Ok(b),
+        Err(_) => Err(backend_err.as_str()),
+    };
+
     if let (Some(ref plain), Some(ref blob)) = (&plain, &blob) {
         check_encryption_coverage(plain, blob, &mut report);
         check_gc_queues(blob, &mut report);
-        check_blob_presence(cfg, blob, &mut report).await;
-        check_blob_orphans(cfg, blob, &mut report).await;
-        check_blob_cold_status(cfg, blob, &mut report).await;
+        check_blob_presence(backend_ref, blob, &mut report).await;
+        check_blob_orphans(backend_ref, blob, &mut report).await;
+        check_blob_cold_status(backend_ref, blob, &mut report).await;
     }
 
-    check_catalog_hot(cfg, &mut report).await;
-    check_bucket_it_config(cfg, &mut report).await;
-    check_catalog_remote(cfg, keys, &mut report).await;
+    check_catalog_hot(cfg, backend_ref, &mut report).await;
+    check_bucket_it_config(backend_ref, &mut report).await;
+    check_catalog_remote(cfg, keys, backend_ref, &mut report).await;
 
     Ok(report)
 }
 
 /// Report whether the local catalog is fully published to the default backend.
-async fn check_catalog_remote(cfg: &Config, keys: &DekProvider, report: &mut DoctorReport) {
-    let backend = match cfg.init_storage_backend().await {
+async fn check_catalog_remote(
+    cfg: &Config,
+    keys: &DekProvider,
+    backend: Result<&BackendKind, &str>,
+    report: &mut DoctorReport,
+) {
+    let backend = match backend {
         Ok(b) => b,
         Err(e) => {
             report.warn(
@@ -216,7 +249,7 @@ async fn check_catalog_remote(cfg: &Config, keys: &DekProvider, report: &mut Doc
         }
     };
 
-    match cfg.catalog_remote_state(&backend, keys).await {
+    match cfg.catalog_remote_state(backend, keys).await {
         Ok(state) => {
             use crate::config::CatalogRemoteState;
             match state {
@@ -445,13 +478,17 @@ fn check_gc_queues(blob: &BlobIndex, report: &mut DoctorReport) {
     }
 }
 
-async fn check_blob_presence(cfg: &Config, blob: &BlobIndex, report: &mut DoctorReport) {
+async fn check_blob_presence(
+    backend: Result<&BackendKind, &str>,
+    blob: &BlobIndex,
+    report: &mut DoctorReport,
+) {
     if blob.path_index.is_empty() {
         report.pass("blob-presence", "no indexed blobs");
         return;
     }
 
-    let backend = match cfg.init_storage_backend().await {
+    let backend = match backend {
         Ok(b) => b,
         Err(e) => {
             report.fail("blob-presence", format!("backend init failed: {}", e));
@@ -499,8 +536,12 @@ const MAX_ORPHAN_SAMPLES: usize = 5;
 ///
 /// Warn-only: publish completeness should prevent this; multi-device-safe
 /// reclaim is a separate follow-up.
-async fn check_blob_orphans(cfg: &Config, blob: &BlobIndex, report: &mut DoctorReport) {
-    let backend = match cfg.init_storage_backend().await {
+async fn check_blob_orphans(
+    backend: Result<&BackendKind, &str>,
+    blob: &BlobIndex,
+    report: &mut DoctorReport,
+) {
+    let backend = match backend {
         Ok(b) => b,
         Err(e) => {
             report.warn("blob-orphans", format!("backend init failed: {}", e));
@@ -554,9 +595,6 @@ async fn check_blob_orphans(cfg: &Config, blob: &BlobIndex, report: &mut DoctorR
     report.warn("blob-orphans", detail);
 }
 
-/// Max concurrent HeadObject probes for cold-storage doctor checks.
-const COLD_STAT_CONCURRENCY: usize = 16;
-
 /// Cap on blob HEAD probes for `blob-cold-status`.
 ///
 /// Doctor runs routinely, so it samples instead of scanning the whole
@@ -570,8 +608,12 @@ const COLD_SAMPLE_CAP: usize = 64;
 /// Uses HeadObject-style [`BackendKind::stat_object`] so probes do not
 /// re-warm Intelligent-Tiering objects. Fail if any present catalog
 /// object is archived. Warn when S3 storage class is not STANDARD.
-async fn check_catalog_hot(cfg: &Config, report: &mut DoctorReport) {
-    let backend = match cfg.init_storage_backend().await {
+async fn check_catalog_hot(
+    cfg: &Config,
+    backend: Result<&BackendKind, &str>,
+    report: &mut DoctorReport,
+) {
+    let backend = match backend {
         Ok(b) => b,
         Err(e) => {
             report.warn("catalog-hot", format!("backend init failed: {}", e));
@@ -691,13 +733,17 @@ async fn check_catalog_hot(cfg: &Config, report: &mut DoctorReport) {
 /// blob-presence). Prefer HeadObject via classify (no GET). Samples up
 /// to [`COLD_SAMPLE_CAP`] blobs so routine runs stay cheap on massive
 /// vaults; `blu thaw --status` does the full scan on demand.
-async fn check_blob_cold_status(cfg: &Config, blob: &BlobIndex, report: &mut DoctorReport) {
+async fn check_blob_cold_status(
+    backend: Result<&BackendKind, &str>,
+    blob: &BlobIndex,
+    report: &mut DoctorReport,
+) {
     if blob.path_index.is_empty() {
         report.pass("blob-cold-status", "no indexed blobs");
         return;
     }
 
-    let backend = match cfg.init_storage_backend().await {
+    let backend = match backend {
         Ok(b) => b,
         Err(e) => {
             report.warn("blob-cold-status", format!("backend init failed: {}", e));
@@ -725,7 +771,7 @@ async fn check_blob_cold_status(cfg: &Config, blob: &BlobIndex, report: &mut Doc
         String::new()
     };
 
-    let plan = match classify_blobs(&backend, &paths, COLD_STAT_CONCURRENCY).await {
+    let plan = match classify_blobs(backend, &paths).await {
         Ok(p) => p,
         Err(e) => {
             report.warn(
@@ -771,8 +817,8 @@ async fn check_blob_cold_status(cfg: &Config, blob: &BlobIndex, report: &mut Doc
 /// operator-applied bucket Intelligent-Tiering configuration they only
 /// reach the automatic (instant) tiers and never Deep Archive Access.
 /// Warn-only: IAM may deny `s3:GetIntelligentTieringConfiguration`.
-async fn check_bucket_it_config(cfg: &Config, report: &mut DoctorReport) {
-    let backend = match cfg.init_storage_backend().await {
+async fn check_bucket_it_config(backend: Result<&BackendKind, &str>, report: &mut DoctorReport) {
+    let backend = match backend {
         Ok(b) => b,
         Err(e) => {
             report.warn("bucket-it-config", format!("backend init failed: {}", e));

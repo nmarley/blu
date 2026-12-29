@@ -16,9 +16,27 @@ pub struct Args {
     #[arg(short = 'v', long, action = ArgAction::Count, global = true)]
     pub verbose: u8,
 
+    /// Maximum concurrent storage operations (default: 3)
+    #[arg(short = 'j', long, global = true, value_parser = parse_jobs)]
+    pub jobs: Option<usize>,
+
     /// The subcommand to run
     #[command(subcommand)]
     pub action: Action,
+}
+
+/// Parse `--jobs`, rejecting zero.
+///
+/// `clap::value_parser!(usize)` has no ranged variant, so the lower bound
+/// is enforced here instead of through `.range(1..)`.
+fn parse_jobs(value: &str) -> Result<usize, String> {
+    let jobs: usize = value
+        .parse()
+        .map_err(|_| format!("`{value}` is not a valid job count"))?;
+    if jobs == 0 {
+        return Err("job count must be at least 1".to_string());
+    }
+    Ok(jobs)
 }
 
 /// The possible subcommands to be run from blu-cli
@@ -571,10 +589,6 @@ pub struct BackendMirrorArgs {
     /// Only mirror blobs referenced by files with this tag
     #[arg(long)]
     pub tag: Option<String>,
-
-    /// Number of concurrent transfers
-    #[arg(long, default_value = "16", value_parser = clap::value_parser!(u16).range(1..))]
-    pub jobs: u16,
 }
 
 #[allow(missing_docs)]
@@ -587,10 +601,6 @@ pub struct BackendDiffArgs {
     /// Second backend name
     #[arg(long)]
     pub to: String,
-
-    /// Number of concurrent checks
-    #[arg(long, default_value = "16", value_parser = clap::value_parser!(u16).range(1..))]
-    pub jobs: u16,
 }
 
 #[allow(missing_docs)]
@@ -619,4 +629,83 @@ pub struct IdentityRecoverArgs {
     /// Overwrite an existing identity
     #[arg(long)]
     pub force: bool,
+}
+
+#[cfg(test)]
+mod test {
+    use super::{Action, Args};
+    use clap::Parser;
+
+    fn parse(argv: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(argv)
+    }
+
+    /// `--jobs` is global: it must parse before or after every subcommand
+    /// so one concurrency budget covers the whole run.
+    #[test]
+    fn jobs_parses_before_and_after_subcommands() {
+        let cases: &[(&[&str], usize)] = &[
+            (&["blu", "--jobs", "4", "restore", "--all"], 4),
+            (&["blu", "restore", "--all", "--jobs", "4"], 4),
+            (&["blu", "-j", "2", "backup"], 2),
+            (&["blu", "backup", "--jobs", "2"], 2),
+            (&["blu", "doctor", "--jobs", "2"], 2),
+            (&["blu", "thaw", "--all", "--jobs", "4"], 4),
+            (&["blu", "serve", "--jobs", "4"], 4),
+            (
+                &[
+                    "blu", "backend", "mirror", "--from", "a", "--to", "b", "--jobs", "8",
+                ],
+                8,
+            ),
+            (
+                &[
+                    "blu", "backend", "diff", "--from", "a", "--to", "b", "--jobs", "8",
+                ],
+                8,
+            ),
+            (&["blu", "status", "--jobs", "5"], 5),
+            (&["blu", "pull", "--jobs", "1"], 1),
+            (&["blu", "rm", "--all", "--jobs", "3"], 3),
+            (&["blu", "defrag-blobs", "--jobs", "3"], 3),
+        ];
+
+        for (argv, expected) in cases {
+            let args = parse(argv).unwrap_or_else(|e| panic!("{argv:?} failed: {e}"));
+            assert_eq!(args.jobs, Some(*expected), "{argv:?}");
+        }
+    }
+
+    /// Omitting `--jobs` leaves the transport on its default budget.
+    #[test]
+    fn jobs_defaults_to_none() {
+        let args = parse(&["blu", "restore", "--all"]).unwrap();
+        assert_eq!(args.jobs, None);
+    }
+
+    /// Zero is not a usable budget; clap must reject it.
+    #[test]
+    fn jobs_rejects_zero() {
+        let cases: &[&[&str]] = &[
+            &["blu", "restore", "--all", "--jobs", "0"],
+            &["blu", "--jobs", "0", "backup"],
+        ];
+        for argv in cases {
+            assert!(parse(argv).is_err(), "{argv:?} must be rejected");
+        }
+    }
+
+    /// The removed per-subcommand `--jobs` fields must not linger: a
+    /// mirror invocation without `--jobs` still parses.
+    #[test]
+    fn backend_mirror_and_diff_no_longer_require_jobs() {
+        match parse(&["blu", "backend", "mirror", "--from", "a", "--to", "b"])
+            .unwrap()
+            .action
+        {
+            Action::Backend(_) => {}
+            other => panic!("expected backend action, got {other:?}"),
+        }
+        assert!(parse(&["blu", "backend", "diff", "--from", "a", "--to", "b"]).is_ok());
+    }
 }

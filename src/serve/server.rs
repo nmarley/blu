@@ -29,7 +29,7 @@ use tokio::task::JoinHandle;
 
 use crate::blob::{BlobBuffer, BlobIndex, EncBlobReader};
 use crate::block::{ChunkMeta, FileRef, DEFAULT_CHUNK_SIZE};
-use crate::cli::helpers::{load_config_and_keys, LoadOptions};
+use crate::cli::helpers::{init_backend, load_config_and_keys, LoadOptions};
 use crate::config::Config;
 use crate::dek_provider::DekProvider;
 use crate::error::BluError;
@@ -157,7 +157,7 @@ pub async fn serve(bind_addr: Option<String>, cache_blobs: Option<usize>) -> Res
     let (cfg, keys) = load_config_and_keys(&LoadOptions::default())?;
 
     info!("initializing storage backend");
-    let backend = cfg.init_storage_backend().await?;
+    let backend = init_backend(&cfg, None).await?;
 
     // Shared readiness slot: None until sync completes, then Some.
     let ready: Arc<OnceLock<ServeState>> = Arc::new(OnceLock::new());
@@ -958,9 +958,6 @@ fn unique_blob_paths_for_file(
     Ok(paths)
 }
 
-/// Concurrency cap for GET preflight blob probes.
-const PREFLIGHT_CONCURRENCY: usize = 8;
-
 /// Probe every blob needed for `fileref` (bounded-concurrency HEADs)
 /// and error if any are archived or restoring (do not GET; does not
 /// re-warm IT tiers).
@@ -970,7 +967,7 @@ async fn ensure_file_blobs_readable(
     fileref: &FileRef,
 ) -> Result<(), BluError> {
     let paths = unique_blob_paths_for_file(redb, fileref)?;
-    let plan = thaw::classify_blobs(backend, &paths, PREFLIGHT_CONCURRENCY).await?;
+    let plan = thaw::classify_blobs(backend, &paths).await?;
     if let Some(e) = preflight_error(&plan) {
         return Err(e);
     }
