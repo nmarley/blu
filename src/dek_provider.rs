@@ -249,15 +249,119 @@ pub fn encrypt_envelope_segmented(
     Ok(output)
 }
 
+/// Decrypt the segments `start_seg..=end_seg` of a v3 blob, handing each
+/// segment's valid plaintext bytes to `on_segment` as it is decrypted.
+///
+/// `segment_bytes` is the on-disk segment payload that begins at segment
+/// `start_seg` and must hold at least one record per requested segment.
+/// The DEK is unwrapped once for the whole range and dropped (zeroized)
+/// when this returns, so callers never hold key material between
+/// fetches.
+///
+/// Each callback slice is trimmed to the pre-padding byte count, so a
+/// caller concatenating the slices sees exactly the blob's compressed
+/// stream, with the final segment's zero padding removed.
+///
+/// Segments are always authenticated before the oversized
+/// `plaintext_len` check runs: a tampered header must surface as an
+/// authentication failure, while a header that is internally consistent
+/// but too long surfaces as a clean error.
+pub fn decrypt_v3_segments_into<F>(
+    header: &v3format::V3Header,
+    start_seg: u32,
+    end_seg: u32,
+    segment_bytes: &[u8],
+    keys: &DekProvider,
+    mut on_segment: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
+    if start_seg > end_seg {
+        return Err(BluError::DecryptionFailed(format!(
+            "v3 segment range start {} is after end {}",
+            start_seg, end_seg
+        )));
+    }
+    if end_seg >= header.segment_count {
+        return Err(BluError::DecryptionFailed(format!(
+            "requested segment {} but blob has only {} segments",
+            end_seg, header.segment_count
+        )));
+    }
+
+    let on_disk_segment = header.on_disk_segment_size();
+    let needed_bytes = (end_seg as usize - start_seg as usize)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(on_disk_segment))
+        .ok_or_else(|| {
+            BluError::DecryptionFailed(format!(
+                "v3 segment range {}..={} overflows the address space",
+                start_seg, end_seg
+            ))
+        })?;
+    if segment_bytes.len() < needed_bytes {
+        return Err(BluError::DecryptionFailed(format!(
+            "v3 blob truncated: need {} bytes for segments {}..={}, got {}",
+            needed_bytes,
+            start_seg,
+            end_seg,
+            segment_bytes.len()
+        )));
+    }
+
+    let dek = keys.unwrap_dek(&header.wrapped_dek, header.kek_version)?;
+    let aad = SegmentAad {
+        segment_size: header.segment_size,
+        segment_count: header.segment_count,
+        plaintext_len: header.plaintext_len,
+    };
+
+    for i in start_seg..=end_seg {
+        let rel = (i - start_seg) as usize * on_disk_segment;
+        let record = &segment_bytes[rel..rel + on_disk_segment];
+        let plain = dek.decrypt_segment(i as u64, &aad, record)?;
+
+        // Trim the final segment's zero padding: the valid bytes are
+        // whatever the header's plaintext_len leaves for this segment.
+        // Every segment but the last contributes its full plaintext.
+        let seg_start = i as u64 * header.segment_size as u64;
+        let seg_valid = header
+            .plaintext_len
+            .saturating_sub(seg_start)
+            .min(plain.len() as u64) as usize;
+        on_segment(&plain[..seg_valid])?;
+    }
+
+    // Only once every requested segment has authenticated is it safe to
+    // reject a header whose plaintext_len claims more bytes than the
+    // blob geometry can hold. Checking earlier would let a tampered
+    // header mask an authentication failure with a size error.
+    if end_seg == header.segment_count - 1 {
+        let total_decrypted_bytes = header.segment_count as u64 * header.segment_size as u64;
+        if header.plaintext_len > total_decrypted_bytes {
+            return Err(BluError::DecryptionFailed(format!(
+                "v3 header plaintext_len {} exceeds decrypted segment bytes {}",
+                header.plaintext_len, total_decrypted_bytes
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 /// Decrypt and decompress a prefix of a v3 segmented blob.
 ///
-/// Given the full blob bytes `data` (Stage 6f will pass only a fetched
-/// prefix), decrypt segments `0..=up_to_seg`, concatenate the
-/// resulting compressed bytes, and decompress. When `up_to_seg` is the
-/// final segment the whole compressed stream is present, so a normal
-/// decompress runs and the trailing zero padding after the gzip
-/// trailer is ignored. Otherwise a prefix decompress runs, returning
-/// the leading decompressed bytes that the fetched segments cover.
+/// Given the blob bytes `data` (the full file, or any prefix that
+/// reaches the end of segment `up_to_seg`), decrypt segments
+/// `0..=up_to_seg` and stream the resulting compressed bytes straight
+/// into an incremental gzip decoder. When `up_to_seg` is the final
+/// segment the whole compressed stream is present, so the decoder
+/// verifies the gzip trailer; otherwise the bytes decoded from the
+/// fetched segments are returned.
+///
+/// The compressed stream is never materialized whole: each segment's
+/// plaintext goes into the decoder and is dropped.
 ///
 /// The returned bytes are a prefix of the fully-decompressed blob: any
 /// chunk whose decompressed end falls within this prefix can be sliced
@@ -276,56 +380,39 @@ pub fn decrypt_envelope_segmented_prefix(
         )));
     }
 
-    let dek = keys.unwrap_dek(&header.wrapped_dek, header.kek_version)?;
-
-    let aad = SegmentAad {
-        segment_size: header.segment_size,
-        segment_count: header.segment_count,
-        plaintext_len: header.plaintext_len,
-    };
-
-    let on_disk_segment = header.on_disk_segment_size();
-    let mut compressed =
-        Vec::with_capacity((up_to_seg as usize + 1) * header.segment_size as usize);
-
-    for i in 0..=up_to_seg {
-        let start = payload_offset + i as usize * on_disk_segment;
-        let end = start + on_disk_segment;
-        if data.len() < end {
-            return Err(BluError::DecryptionFailed(format!(
-                "v3 blob truncated: need {} bytes for segment {}, got {}",
-                end,
-                i,
-                data.len()
-            )));
-        }
-        let record = &data[start..end];
-        let plain = dek.decrypt_segment(i as u64, &aad, record)?;
-        compressed.extend_from_slice(&plain);
+    let needed_bytes = (up_to_seg as usize)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(header.on_disk_segment_size()))
+        .ok_or_else(|| {
+            BluError::DecryptionFailed(format!(
+                "v3 segment prefix through segment {} overflows the address space",
+                up_to_seg
+            ))
+        })?;
+    let available = data.len() - payload_offset;
+    if available < needed_bytes {
+        return Err(BluError::DecryptionFailed(format!(
+            "v3 blob truncated: need {} bytes for segments 0..={}, got {}",
+            needed_bytes, up_to_seg, available
+        )));
     }
+    let segment_bytes = &data[payload_offset..payload_offset + needed_bytes];
 
-    let is_full = up_to_seg == header.segment_count - 1;
-    if is_full {
-        // The full compressed stream (plus zero padding) is present.
-        // Trim to plaintext_len so the gzip trailer terminates cleanly
-        // and the post-trailer padding is excluded. A plaintext_len
-        // larger than the decrypted bytes indicates a tampered or
-        // corrupted header; return a clean error rather than panicking.
-        let plaintext_len = header.plaintext_len as usize;
-        if plaintext_len > compressed.len() {
-            return Err(BluError::DecryptionFailed(format!(
-                "v3 header plaintext_len {} exceeds decrypted segment bytes {}",
-                plaintext_len,
-                compressed.len()
-            )));
-        }
-        let trimmed = &compressed[..plaintext_len];
-        crate::compression::decompress(trimmed)
+    let mut decoder = crate::compression::IncrementalGzDecoder::new();
+    decrypt_v3_segments_into(&header, 0, up_to_seg, segment_bytes, keys, |plain| {
+        decoder
+            .push(plain)
+            .map_err(|e| BluError::DecryptionFailed(e.to_string()))
+    })?;
+
+    if up_to_seg == header.segment_count - 1 {
+        // The full compressed stream is present: verify the gzip
+        // CRC32/ISIZE trailer.
+        decoder
+            .finish()
             .map_err(|e| BluError::DecryptionFailed(e.to_string()))
     } else {
-        // A compressed prefix: decompress as far as the bytes allow.
-        crate::compression::decompress_prefix(&compressed)
-            .map_err(|e| BluError::DecryptionFailed(e.to_string()))
+        Ok(decoder.into_decompressed())
     }
 }
 
