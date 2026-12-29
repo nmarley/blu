@@ -103,11 +103,11 @@ impl DoctorReport {
 }
 
 /// CLI entry point for `blu doctor`.
-pub async fn doctor(_args: DoctorArgs) -> Result<(), BluError> {
+pub async fn doctor(args: DoctorArgs) -> Result<(), BluError> {
     let (cfg, keys) = load_config_and_keys(&LoadOptions::default())?;
-    // The CLI path honours `--jobs`; `diagnose` stays on the pure default
-    // policy so tests never depend on process-global state.
-    let report = diagnose_with_transport(&cfg, &keys, helpers::transport_config()).await?;
+    // The CLI path honours `--jobs` and `--full`; `diagnose` stays on the
+    // pure default policy so tests never depend on process-global state.
+    let report = diagnose_with_options(&cfg, &keys, helpers::transport_config(), args.full).await?;
     report.print();
     if report.has_failures() {
         Err(BluError::Internal(format!(
@@ -122,21 +122,37 @@ pub async fn doctor(_args: DoctorArgs) -> Result<(), BluError> {
 /// Run phase-1 vault health checks without requiring the agent.
 ///
 /// Callers supply an already-loaded config and key provider (agent or local).
-/// Uses the default transport policy; the CLI path passes `--jobs` through
-/// [`diagnose_with_transport`].
+/// Uses the default transport policy and the bounded blob probe sample; the
+/// CLI path passes `--jobs` and `--full` through [`diagnose_with_options`].
 pub async fn diagnose(cfg: &Config, keys: &DekProvider) -> Result<DoctorReport, BluError> {
-    diagnose_with_transport(cfg, keys, TransportConfig::default()).await
+    diagnose_with_options(cfg, keys, TransportConfig::default(), false).await
 }
 
 /// Run phase-1 vault health checks with an explicit transport policy.
 ///
-/// The backend is built once and shared by every check that needs one, so
-/// doctor neither duplicates clients nor overrides the operator's
-/// concurrency budget.
+/// Samples indexed blob paths instead of probing all of them; use
+/// [`diagnose_with_options`] to request the exhaustive probe.
 pub async fn diagnose_with_transport(
     cfg: &Config,
     keys: &DekProvider,
     transport: TransportConfig,
+) -> Result<DoctorReport, BluError> {
+    diagnose_with_options(cfg, keys, transport, false).await
+}
+
+/// Run phase-1 vault health checks with an explicit transport policy and
+/// blob probe scope.
+///
+/// The backend is built once and shared by every check that needs one, so
+/// doctor neither duplicates clients nor overrides the operator's
+/// concurrency budget. Blob presence and cold status come from a single
+/// bounded, concurrent classification pass: `full_presence` probes every
+/// indexed blob path, otherwise doctor samples [`BLOB_SAMPLE_CAP`] of them.
+pub async fn diagnose_with_options(
+    cfg: &Config,
+    keys: &DekProvider,
+    transport: TransportConfig,
+    full_presence: bool,
 ) -> Result<DoctorReport, BluError> {
     let mut report = DoctorReport::default();
 
@@ -219,9 +235,8 @@ pub async fn diagnose_with_transport(
     if let (Some(ref plain), Some(ref blob)) = (&plain, &blob) {
         check_encryption_coverage(plain, blob, &mut report);
         check_gc_queues(blob, &mut report);
-        check_blob_presence(backend_ref, blob, &mut report).await;
+        check_blob_presence_and_cold(backend_ref, blob, full_presence, &mut report).await;
         check_blob_orphans(backend_ref, blob, &mut report).await;
-        check_blob_cold_status(backend_ref, blob, &mut report).await;
     }
 
     check_catalog_hot(cfg, backend_ref, &mut report).await;
@@ -478,54 +493,142 @@ fn check_gc_queues(blob: &BlobIndex, report: &mut DoctorReport) {
     }
 }
 
-async fn check_blob_presence(
+/// Cap on blob HEAD probes in a routine `blu doctor` run.
+///
+/// Doctor runs routinely, so it samples instead of scanning the whole
+/// index: 64 probes is effectively free, while an unbounded scan gets
+/// slow and spendy on massive media vaults. `--full` and
+/// `blu thaw --status` do the exhaustive scan on demand.
+pub(crate) const BLOB_SAMPLE_CAP: usize = 64;
+
+/// Check indexed blob presence and archive-tier status in one probe pass.
+///
+/// Both answers come from a single bounded, concurrent
+/// [`classify_blobs`] call using HEAD-style [`BackendKind::stat_object`],
+/// so a routine doctor run costs at most [`BLOB_SAMPLE_CAP`] probes no
+/// matter how many checks need the result. Presence fails on stat errors
+/// and missing objects; cold status is informational and warns only.
+async fn check_blob_presence_and_cold(
     backend: Result<&BackendKind, &str>,
     blob: &BlobIndex,
+    full_presence: bool,
     report: &mut DoctorReport,
 ) {
     if blob.path_index.is_empty() {
         report.pass("blob-presence", "no indexed blobs");
+        report.pass("blob-cold-status", "no indexed blobs");
         return;
     }
 
     let backend = match backend {
         Ok(b) => b,
         Err(e) => {
-            report.fail("blob-presence", format!("backend init failed: {}", e));
+            report.fail("blob-presence", format!("backend init failed: {e}"));
+            report.warn("blob-cold-status", format!("backend init failed: {e}"));
             return;
         }
     };
 
-    let mut missing = 0usize;
-    let mut checked = 0usize;
-    for path in blob.path_index.keys() {
-        checked += 1;
-        match backend.exists(path).await {
-            Ok(true) => {}
-            Ok(false) => missing += 1,
-            Err(e) => {
-                report.fail(
-                    "blob-presence",
-                    format!("exists check failed for {}: {}", path.display(), e),
-                );
-                return;
-            }
-        }
-    }
-
-    if missing == 0 {
-        report.pass(
-            "blob-presence",
-            format!("all {} indexed blob path(s) present on backend", checked),
-        );
+    let all_paths = all_indexed_blob_paths(blob);
+    let total = all_paths.len();
+    let sample = if full_presence {
+        all_paths
     } else {
+        sample_evenly(&all_paths, BLOB_SAMPLE_CAP)
+    };
+    let sampled = sample.len() < total;
+
+    let plan = match classify_blobs(backend, &sample).await {
+        Ok(plan) => plan,
+        Err(e) => {
+            report.fail("blob-presence", format!("unable to classify blobs: {e}"));
+            report.warn("blob-cold-status", format!("unable to classify blobs: {e}"));
+            return;
+        }
+    };
+
+    if let Some((path, msg)) = plan.errors.first() {
         report.fail(
             "blob-presence",
             format!(
-                "{}/{} indexed blob path(s) missing from backend",
-                missing, checked
+                "{} blob stat error(s); first {}: {}",
+                plan.errors.len(),
+                path.display(),
+                msg
             ),
         );
+    } else if !plan.missing.is_empty() {
+        let detail = if sampled {
+            format!(
+                "{}/{} sampled indexed blob path(s) missing from backend ({} total)",
+                plan.missing.len(),
+                sample.len(),
+                total
+            )
+        } else {
+            format!(
+                "{}/{} indexed blob path(s) missing from backend",
+                plan.missing.len(),
+                total
+            )
+        };
+        report.fail("blob-presence", detail);
+    } else if sampled {
+        report.pass(
+            "blob-presence",
+            format!(
+                "sampled {} of {} indexed blob path(s) present on backend \
+                 (use --full to check all)",
+                sample.len(),
+                total
+            ),
+        );
+    } else {
+        report.pass(
+            "blob-presence",
+            format!("all {} indexed blob path(s) present on backend", total),
+        );
+    }
+
+    if matches!(backend, BackendKind::Local(_)) {
+        report.pass(
+            "blob-cold-status",
+            format!("local backend ({} blob path(s) always available)", total),
+        );
+        return;
+    }
+
+    if !plan.errors.is_empty() {
+        report.fail(
+            "blob-cold-status",
+            format!(
+                "{} blob stat error(s); {}",
+                plan.errors.len(),
+                format_cold_summary(&plan)
+            ),
+        );
+        return;
+    }
+
+    let sampled_note = if sampled {
+        format!("sampled {} of ", sample.len())
+    } else {
+        String::new()
+    };
+    let detail = format!(
+        "{}{} indexed blob(s): {}",
+        sampled_note,
+        total,
+        format_cold_summary(&plan)
+    );
+
+    if plan.blocked_count() > 0 {
+        report.warn(
+            "blob-cold-status",
+            format!("{detail}; run `blu thaw --status` / `blu thaw --all` before full restore"),
+        );
+    } else {
+        report.pass("blob-cold-status", detail);
     }
 }
 
@@ -594,14 +697,6 @@ async fn check_blob_orphans(
     }
     report.warn("blob-orphans", detail);
 }
-
-/// Cap on blob HEAD probes for `blob-cold-status`.
-///
-/// Doctor runs routinely, so it samples instead of scanning the whole
-/// index: 64 probes is effectively free, while an unbounded scan gets
-/// slow and spendy on massive media vaults. Full classification is
-/// still available via `blu thaw --status`.
-const COLD_SAMPLE_CAP: usize = 64;
 
 /// Ensure catalog objects (indexes + keys) are immediately readable.
 ///
@@ -723,91 +818,6 @@ async fn check_catalog_hot(
                 checked, missing
             ),
         );
-    }
-}
-
-/// Summarize archive tier status for indexed content-addressed blobs.
-///
-/// Informational for cold media vaults: archived blobs are expected after
-/// long idle periods. Fail only on stat errors (missing covered by
-/// blob-presence). Prefer HeadObject via classify (no GET). Samples up
-/// to [`COLD_SAMPLE_CAP`] blobs so routine runs stay cheap on massive
-/// vaults; `blu thaw --status` does the full scan on demand.
-async fn check_blob_cold_status(
-    backend: Result<&BackendKind, &str>,
-    blob: &BlobIndex,
-    report: &mut DoctorReport,
-) {
-    if blob.path_index.is_empty() {
-        report.pass("blob-cold-status", "no indexed blobs");
-        return;
-    }
-
-    let backend = match backend {
-        Ok(b) => b,
-        Err(e) => {
-            report.warn("blob-cold-status", format!("backend init failed: {}", e));
-            return;
-        }
-    };
-
-    if matches!(backend, BackendKind::Local(_)) {
-        report.pass(
-            "blob-cold-status",
-            format!(
-                "local backend ({} blob path(s) always available)",
-                blob.path_index.len()
-            ),
-        );
-        return;
-    }
-
-    let all_paths = all_indexed_blob_paths(blob);
-    let total = all_paths.len();
-    let paths = sample_evenly(&all_paths, COLD_SAMPLE_CAP);
-    let sampled_note = if paths.len() < total {
-        format!("sampled {} of ", paths.len())
-    } else {
-        String::new()
-    };
-
-    let plan = match classify_blobs(backend, &paths).await {
-        Ok(p) => p,
-        Err(e) => {
-            report.warn(
-                "blob-cold-status",
-                format!("unable to classify blobs: {}", e),
-            );
-            return;
-        }
-    };
-
-    if !plan.errors.is_empty() {
-        report.fail(
-            "blob-cold-status",
-            format!(
-                "{} blob stat error(s); {}",
-                plan.errors.len(),
-                format_cold_summary(&plan)
-            ),
-        );
-        return;
-    }
-
-    let detail = format!(
-        "{}{} indexed blob(s): {}",
-        sampled_note,
-        total,
-        format_cold_summary(&plan)
-    );
-
-    if plan.blocked_count() > 0 {
-        report.warn(
-            "blob-cold-status",
-            format!("{detail}; run `blu thaw --status` / `blu thaw --all` before full restore"),
-        );
-    } else {
-        report.pass("blob-cold-status", detail);
     }
 }
 
@@ -1059,6 +1069,132 @@ mod tests {
                 || orphans.detail.contains("not in catalog"),
             "detail={}",
             orphans.detail
+        );
+    }
+
+    /// Write `count` distinct blobs to `backend` and index them.
+    async fn blob_index_with_blobs(backend: &BackendKind, count: usize) -> BlobIndex {
+        let mut blob = BlobIndex::new();
+        for i in 0..count {
+            let data = format!("doctor-blob-{i}").into_bytes();
+            let hash = Hash::from(crate::hash::multihash(&data).to_bytes());
+            let path = backend.write_data(&hash, data).await.unwrap();
+            let location = BlobBlockLocation::new(path, Position { offset: 0, size: 4 });
+            blob.add_chunk_location(&hash, &location);
+        }
+        blob
+    }
+
+    #[tokio::test]
+    async fn blob_checks_sample_indexed_paths_by_default() {
+        let datadir = tempdir().unwrap();
+        let local = crate::storage::Local::new(datadir.path());
+        let backend = BackendKind::Local(local.clone());
+        let blob = blob_index_with_blobs(&backend, 100).await;
+
+        let mut report = DoctorReport::default();
+        check_blob_presence_and_cold(Ok(&backend), &blob, false, &mut report).await;
+
+        assert_eq!(
+            local.stat_calls(),
+            BLOB_SAMPLE_CAP as u64,
+            "a routine run must probe exactly one bounded sample"
+        );
+
+        let presence = report
+            .checks
+            .iter()
+            .find(|c| c.name == "blob-presence")
+            .expect("blob-presence check");
+        assert_eq!(presence.status, CheckStatus::Pass);
+        assert!(
+            presence.detail.contains("sampled 64 of 100"),
+            "detail={}",
+            presence.detail
+        );
+        assert!(
+            presence.detail.contains("--full"),
+            "detail={}",
+            presence.detail
+        );
+
+        let cold = report
+            .checks
+            .iter()
+            .find(|c| c.name == "blob-cold-status")
+            .expect("blob-cold-status check");
+        assert_eq!(cold.status, CheckStatus::Pass);
+        assert!(
+            cold.detail.contains("100 blob path(s) always available"),
+            "detail={}",
+            cold.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn diagnose_samples_blob_probes_on_a_large_vault() {
+        let (_tmp, cfg, keys) = setup_vault();
+        let backend = cfg.init_storage_backend().await.unwrap();
+        let blob = blob_index_with_blobs(&backend, 100).await;
+        cfg.write_blob_index(&blob, &keys).unwrap();
+
+        let report = diagnose(&cfg, &keys).await.unwrap();
+        assert!(
+            !report.has_failures(),
+            "unexpected failures: {:?}",
+            report.checks
+        );
+        let presence = report
+            .checks
+            .iter()
+            .find(|c| c.name == "blob-presence")
+            .expect("blob-presence check");
+        assert_eq!(presence.status, CheckStatus::Pass);
+        assert!(
+            presence.detail.contains("sampled 64 of 100"),
+            "detail={}",
+            presence.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn blob_checks_full_probe_finds_unsampled_missing_blob() {
+        let datadir = tempdir().unwrap();
+        let local = crate::storage::Local::new(datadir.path());
+        let backend = BackendKind::Local(local.clone());
+        let blob = blob_index_with_blobs(&backend, 100).await;
+
+        // Delete a blob the default sample never reaches.
+        let all = all_indexed_blob_paths(&blob);
+        let sample = sample_evenly(&all, BLOB_SAMPLE_CAP);
+        let unsampled = all
+            .iter()
+            .find(|path| !sample.contains(path))
+            .expect("100 paths, 64 sampled")
+            .clone();
+        fs::remove_file(local.datadir().join(&unsampled)).unwrap();
+
+        let mut report = DoctorReport::default();
+        check_blob_presence_and_cold(Ok(&backend), &blob, true, &mut report).await;
+
+        assert_eq!(local.stat_calls(), all.len() as u64);
+        let presence = report
+            .checks
+            .iter()
+            .find(|c| c.name == "blob-presence")
+            .expect("blob-presence check");
+        assert_eq!(presence.status, CheckStatus::Fail);
+        assert!(
+            presence
+                .detail
+                .contains("1/100 indexed blob path(s) missing"),
+            "detail={}",
+            presence.detail
+        );
+        assert!(
+            !presence.detail.contains("sampled"),
+            "detail={}",
+            presence.detail
         );
     }
 

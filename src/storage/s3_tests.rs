@@ -785,6 +785,64 @@ async fn mock_restore_object_without_prior_does_not_deadlock() {
     assert_eq!(server.inner.attempts("POST", key), 2);
 }
 
+/// Restore initiation works from the classification it was planned with.
+///
+/// Classifying a set of archived blobs costs one HEAD each, and requesting
+/// their restores must not add another HEAD pass: the plan is updated in
+/// memory from the initiation result instead.
+#[tokio::test]
+async fn mock_thaw_classifies_and_initiates_without_second_head_pass() {
+    use crate::thaw::{classify_blobs, initiate_thaw};
+
+    let server = MockS3::start().await;
+    let backend = crate::storage::BackendKind::AmazonS3(server.backend(fast_transport(2)));
+
+    let keys: Vec<String> = (0..3)
+        .map(|i| format!("blobs/6/aaa/aaabb/archived-{i}"))
+        .collect();
+    for key in &keys {
+        server.put(
+            key,
+            MockObject {
+                data: b"archived".to_vec(),
+                storage_class: Some("GLACIER".to_string()),
+                ..MockObject::default()
+            },
+        );
+    }
+    let paths: Vec<PathBuf> = keys.iter().map(PathBuf::from).collect();
+
+    let mut plan = classify_blobs(&backend, &paths).await.unwrap();
+    assert_eq!(plan.archived.len(), 3);
+
+    let init = initiate_thaw(&backend, &plan, &RestoreOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(init.initiated.len(), 3);
+    assert!(init.failed.is_empty());
+    plan.mark_initiated(&init);
+
+    assert!(plan.archived.is_empty());
+    assert_eq!(plan.restoring.len(), 3);
+    assert!(plan
+        .restoring
+        .iter()
+        .all(|cold| cold.stat.availability == ObjectAvailability::Restoring));
+
+    for key in &keys {
+        assert_eq!(
+            server.inner.attempts("HEAD", key),
+            1,
+            "each blob must be HEADed exactly once ({key})"
+        );
+        assert_eq!(
+            server.inner.attempts("POST", key),
+            1,
+            "each archived blob needs exactly one RestoreObject ({key})"
+        );
+    }
+}
+
 /// Deterministic low-compressibility bytes, so blobs span real
 /// segments.
 fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {

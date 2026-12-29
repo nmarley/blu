@@ -14,7 +14,7 @@ use crate::restore::{
 use crate::storage::{self, RestoreTier};
 use crate::thaw::{
     self, blocked_restore_error, classify_blobs, default_poll_backoff, default_restore_options,
-    format_cold_summary, initiate_thaw, wait_until_readable, Selection,
+    format_cold_summary, initiate_thaw, wait_for_plan, Selection,
 };
 
 /// Refresh interval for the interactive restore bar, so it never looks
@@ -136,6 +136,7 @@ async fn thaw_needed_blobs(
     if args.standard {
         opts.tier = RestoreTier::Standard;
     }
+    let mut initiated_any = false;
     if !cold.archived.is_empty() {
         println!(
             "Initiating thaw for {} archived blob(s)...",
@@ -151,7 +152,8 @@ async fn thaw_needed_blobs(
                 init.failed.len()
             )));
         }
-        cold = classify_blobs(backend, blob_paths).await?;
+        initiated_any = !init.initiated.is_empty();
+        cold.mark_initiated(&init);
     }
 
     if cold.blocked_count() > 0 {
@@ -165,7 +167,14 @@ async fn thaw_needed_blobs(
         let timeout = args
             .timeout_hours
             .map(|hours| std::time::Duration::from_secs(hours * 3600));
-        cold = wait_until_readable(backend, blob_paths, default_poll_backoff(), timeout).await?;
+        cold = wait_for_plan(
+            backend,
+            cold,
+            initiated_any,
+            default_poll_backoff(),
+            timeout,
+        )
+        .await?;
     }
 
     if cold.blocked_count() > 0 {
@@ -784,5 +793,46 @@ mod test {
              reused 1.00 KiB from partial files"
         );
         assert_eq!(lines[2], "Elapsed 1.00s, average 512 B/s");
+    }
+
+    /// Restore must classify the plan's blobs exactly once before any thaw
+    /// or wait work. A Local backend counts its own metadata probes, so a
+    /// second classification pass shows up as extra stat calls.
+    #[tokio::test]
+    async fn thaw_needed_blobs_classifies_each_blob_once() {
+        use crate::storage::{BackendKind, Local};
+        use tempfile::tempdir;
+
+        let datadir = tempdir().unwrap();
+        let local = Local::new(datadir.path());
+        let backend = BackendKind::Local(local.clone());
+
+        let mut blob_paths = Vec::new();
+        for i in 0..4u8 {
+            let data = vec![i; 8];
+            let hash = Hash::from(hash::multihash(&data).to_bytes());
+            blob_paths.push(backend.write_data(&hash, data).await.unwrap());
+        }
+
+        let args = RestoreArgs {
+            file_hashes: Vec::new(),
+            path: None,
+            all: true,
+            to: None,
+            backend: None,
+            thaw: false,
+            wait: false,
+            standard: false,
+            timeout_hours: None,
+        };
+        thaw_needed_blobs(&args, &backend, &blob_paths)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            local.stat_calls(),
+            blob_paths.len() as u64,
+            "expected exactly one classification pass over the needed blobs"
+        );
     }
 }

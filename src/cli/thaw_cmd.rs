@@ -8,7 +8,7 @@ use crate::error::BluError;
 use crate::storage::RestoreTier;
 use crate::thaw::{
     self, all_indexed_blob_paths, classify_blobs, default_poll_backoff, default_restore_options,
-    format_cold_summary, initiate_thaw, plan_blob_set, wait_until_readable, Selection,
+    format_cold_summary, initiate_thaw, plan_blob_set, wait_for_plan, Selection,
     WAIT_POLL_INITIAL_SECS, WAIT_POLL_MAX_SECS,
 };
 
@@ -90,6 +90,7 @@ pub async fn thaw(args: ThawArgs) -> Result<(), BluError> {
         opts.days = days;
     }
 
+    let mut initiated_any = false;
     if !plan.archived.is_empty() {
         println!(
             "Initiating restore for {} archived blob(s) (tier={:?}, days={})...",
@@ -113,8 +114,8 @@ pub async fn thaw(args: ThawArgs) -> Result<(), BluError> {
                 init.failed.len()
             )));
         }
-        // Refresh after initiate so status reflects Restoring.
-        plan = classify_blobs(&backend, &blob_paths).await?;
+        initiated_any = !init.initiated.is_empty();
+        plan.mark_initiated(&init);
         print_plan(&plan);
     }
 
@@ -130,7 +131,14 @@ pub async fn thaw(args: ThawArgs) -> Result<(), BluError> {
             WAIT_POLL_MAX_SECS,
         );
         let timeout = args.timeout_hours.map(|h| Duration::from_secs(h * 3600));
-        plan = wait_until_readable(&backend, &blob_paths, default_poll_backoff(), timeout).await?;
+        plan = wait_for_plan(
+            &backend,
+            plan,
+            initiated_any,
+            default_poll_backoff(),
+            timeout,
+        )
+        .await?;
         print_plan(&plan);
         println!("All requested blobs are readable");
     } else if plan.blocked_count() > 0 {

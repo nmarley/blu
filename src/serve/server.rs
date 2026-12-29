@@ -8,7 +8,7 @@
 //! decrypted blobs. Internal endpoints live under `/_` prefix
 //! (e.g., `/_health`) to avoid collision with S3 bucket names.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -36,10 +36,10 @@ use crate::error::BluError;
 use crate::hash::{Hash, StreamingHash};
 use crate::io::Position;
 use crate::serve::index_sync;
+use crate::serve::preflight::{self, PreflightCache};
 use crate::serve::redb_store::RedbStore;
 use crate::serve::s3xml;
 use crate::storage::BackendKind;
-use crate::thaw::{self, ColdPlan};
 
 /// Default listen address for the serve daemon. Localhost only; the
 /// agent daemon is the trust boundary, not the HTTP server.
@@ -116,6 +116,9 @@ pub struct ServeState {
     /// from `write_mutex` because part uploads do not touch redb or
     /// the blob pipeline until completion.
     multipart_uploads: Mutex<HashMap<String, MultipartState>>,
+    /// Per-blob-path read preflight verdicts. Keeps repeated GETs from
+    /// re-probing blob availability on every request.
+    preflight_cache: PreflightCache,
 }
 
 impl std::fmt::Debug for ServeState {
@@ -207,6 +210,7 @@ pub async fn serve(bind_addr: Option<String>, cache_blobs: Option<usize>) -> Res
                     write_mutex: Mutex::new(()),
                     flush_timer: Mutex::new(None),
                     multipart_uploads: Mutex::new(HashMap::new()),
+                    preflight_cache: PreflightCache::new(),
                 };
 
                 if sync_ready.set(state).is_err() {
@@ -505,13 +509,16 @@ async fn delete_file_cascade(
 /// old FileRef is unlinked).
 async fn reclaim_dead_blobs(state: &ServeState, blobs_dead: &[std::path::PathBuf]) {
     for blob_path in blobs_dead {
-        if let Err(e) = state.backend.delete(blob_path).await {
-            warn!(
-                "failed to delete dead blob {} from backend: {} \
-                 (orphaned blob, will be reclaimed by defrag)",
-                blob_path.display(),
-                e,
-            );
+        match state.backend.delete(blob_path).await {
+            Ok(()) => state.preflight_cache.invalidate(blob_path),
+            Err(e) => {
+                warn!(
+                    "failed to delete dead blob {} from backend: {} \
+                     (orphaned blob, will be reclaimed by defrag)",
+                    blob_path.display(),
+                    e,
+                );
+            }
         }
     }
 }
@@ -827,14 +834,13 @@ async fn get_object_handler(
     };
 
     // Fail fast before streaming so clients get a clear S3 error instead
-    // of a truncated body when a blob is in Deep Archive Access.
-    if let Err(e) = ensure_file_blobs_readable(&s.redb, &s.backend, &fileref).await {
-        return read_error_response(&e).into_response();
-    }
-
+    // of a truncated body when a blob is in Deep Archive Access. Only the
+    // blobs this request will read are preflighted, and their verdicts are
+    // cached, so a repeat GET costs no HEAD at all.
     let total = fileref.total_size();
 
-    // Parse Range header if present.
+    // Parse Range before preflighting so a malformed or unsatisfiable
+    // range is a 416 with no backend probes at all.
     let range = match parse_range_header(&headers, total) {
         Ok(r) => r,
         Err(msg) => {
@@ -842,6 +848,20 @@ async fn get_object_handler(
                 .into_response();
         }
     };
+
+    let paths = match preflight::unique_blob_paths_for_range(
+        &s.redb,
+        &fileref,
+        range.as_ref().map(|r| (r.start, r.end)),
+    ) {
+        Ok(paths) => paths,
+        Err(e) => {
+            return read_error_response(&e).into_response();
+        }
+    };
+    if let Err(e) = s.preflight_cache.ensure_readable(&s.backend, &paths).await {
+        return read_error_response(&e).into_response();
+    }
 
     let last_modified = http_date(s.index_updated_at);
     let etag = format!("\"{}\"", file_hash.dbg_short(16));
@@ -934,68 +954,6 @@ fn read_error_response(
             &other.to_string(),
         ),
     }
-}
-
-/// Unique blob backend paths referenced by a file's chunks.
-fn unique_blob_paths_for_file(
-    redb: &RedbStore,
-    fileref: &FileRef,
-) -> Result<Vec<PathBuf>, BluError> {
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut paths = Vec::new();
-    for chunkmeta in &fileref.chunkmetas {
-        let location =
-            redb.get_blob_location(&chunkmeta.hash)?
-                .ok_or_else(|| BluError::BlockNotFound {
-                    hash: chunkmeta.hash.to_string(),
-                })?;
-        let path = location.blob_path().clone();
-        if seen.insert(path.clone()) {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    Ok(paths)
-}
-
-/// Probe every blob needed for `fileref` (bounded-concurrency HEADs)
-/// and error if any are archived or restoring (do not GET; does not
-/// re-warm IT tiers).
-async fn ensure_file_blobs_readable(
-    redb: &RedbStore,
-    backend: &BackendKind,
-    fileref: &FileRef,
-) -> Result<(), BluError> {
-    let paths = unique_blob_paths_for_file(redb, fileref)?;
-    let plan = thaw::classify_blobs(backend, &paths).await?;
-    if let Some(e) = preflight_error(&plan) {
-        return Err(e);
-    }
-    Ok(())
-}
-
-/// Map a preflight classification to the error a GET would hit.
-///
-/// Backend and inventory problems beat cold-state: `blu thaw` cannot
-/// fix a stat failure or a missing blob. Returns `None` when every
-/// blob is readable.
-fn preflight_error(plan: &ColdPlan) -> Option<BluError> {
-    if let Some((path, msg)) = plan.errors.first() {
-        return Some(BluError::StorageError(format!(
-            "stat {} failed: {msg}",
-            path.display()
-        )));
-    }
-    if let Some(path) = plan.missing.first() {
-        return Some(BluError::StorageFileNotFound { path: path.clone() });
-    }
-    plan.needs_thaw()
-        .next()
-        .map(|cold| BluError::ObjectArchived {
-            path: cold.path.clone(),
-            storage_class: cold.stat.storage_class.clone(),
-            access_tier: cold.stat.archive_status.clone(),
-        })
 }
 
 /// `PUT /{bucket}/{*key}` -- PutObject (or UploadPart when the query
@@ -1780,6 +1738,7 @@ mod test {
             write_mutex: Mutex::new(()),
             flush_timer: Mutex::new(None),
             multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
         }
     }
 
@@ -1841,6 +1800,7 @@ mod test {
             write_mutex: Mutex::new(()),
             flush_timer: Mutex::new(None),
             multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
         }
     }
 
@@ -1957,98 +1917,159 @@ mod test {
         assert!(body.contains("boom"));
     }
 
-    #[tokio::test]
-    async fn ensure_file_blobs_readable_local_ok() {
-        let file_data = b"serve-cold-preflight";
-        let (state, _) = data_state("hot.txt", file_data).await;
-        let (fileref, _) = resolve_path(&state.redb, "hot.txt")
-            .unwrap()
-            .expect("path present");
-        ensure_file_blobs_readable(&state.redb, &state.backend, &fileref)
-            .await
+    /// Build a `ServeState` whose single file is three chunks, each in its
+    /// own blob, so a test can tell which blob a preflight touched.
+    async fn three_blob_state(path: &str) -> (ServeState, Vec<u8>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let redb_path = tmp.path().join("test.redb");
+        let backend = BackendKind::Local(Local::new(tmp.path().join("data")));
+
+        let kek = crate::keys::kek::Kek::generate();
+        let keys = DekProvider::Local {
+            kek,
+            kek_version: 0,
+        };
+
+        let mut blob_idx = BlobIndex::new();
+        let mut chunkmetas = Vec::new();
+        let mut file_data = Vec::new();
+        for i in 0..3u8 {
+            let chunk: Vec<u8> = (0..1000u32)
+                .map(|n| (n as u8).wrapping_add(i * 37))
+                .collect();
+            chunkmetas.push(ChunkMeta {
+                hash: Hash::from(hash::multihash(&chunk).to_bytes()),
+                size: chunk.len(),
+            });
+            let mut data = chunk.clone();
+            let mut blob_buf = crate::blob::BlobBuffer::new(&backend, keys.clone());
+            blob_buf.add_chunk(&mut data, &mut blob_idx).await.unwrap();
+            blob_buf.finalize(&mut blob_idx).await.unwrap();
+            file_data.extend_from_slice(&chunk);
+        }
+        assert_eq!(blob_idx.count_blob_files(), 3);
+
+        let fileref = FileRef {
+            chunkmetas,
+            paths: HashSet::from([PathBuf::from(path)]),
+        };
+        let file_hash = Hash::from(hash::multihash(b"three_blob_file").to_bytes());
+        let mut plain = PlainIndex::new_empty();
+        plain.files.insert(file_hash, fileref);
+
+        let store = RedbStore::open(&redb_path).unwrap();
+        store
+            .populate_from_indexes(&plain, &blob_idx, &TagIndex::new())
             .unwrap();
+
+        let blob_reader = EncBlobReader::new(keys.clone(), backend.clone());
+        let state = ServeState {
+            redb: Arc::new(store),
+            bucket_name: "testvault".to_string(),
+            index_updated_at: chrono::Utc
+                .timestamp_opt(1718774400, 0)
+                .unwrap()
+                .naive_utc(),
+            blob_reader: Arc::new(blob_reader),
+            cfg: Config::default(),
+            keys,
+            backend,
+            write_mutex: Mutex::new(()),
+            flush_timer: Mutex::new(None),
+            multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
+        };
+        std::mem::forget(tmp);
+        (state, file_data)
     }
 
-    fn cold_blob(path: &str, availability: crate::storage::ObjectAvailability) -> thaw::ColdBlob {
-        thaw::ColdBlob {
-            path: PathBuf::from(path),
-            stat: crate::storage::ObjectStat {
-                path: PathBuf::from(path),
-                storage_class: Some("INTELLIGENT_TIERING".into()),
-                archive_status: Some("DEEP_ARCHIVE_ACCESS".into()),
-                availability,
-                restore_header: None,
-                content_length: None,
-            },
+    /// Metadata probes the state's local backend has served so far.
+    fn stat_calls(lock: &Arc<OnceLock<ServeState>>) -> u64 {
+        match &lock.get().expect("state ready").backend {
+            BackendKind::Local(local) => local.stat_calls(),
+            _ => panic!("preflight tests expect a local backend"),
         }
     }
 
-    #[test]
-    fn preflight_error_none_when_all_readable() {
-        let plan = ColdPlan {
-            available: vec![PathBuf::from("blobs/a")],
-            ..ColdPlan::default()
-        };
-        assert!(preflight_error(&plan).is_none());
+    async fn get_range(app: &Router, range: &str) -> axum::response::Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/testvault/three.bin")
+                    .header("Range", range)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
     }
 
-    #[test]
-    fn preflight_error_maps_first_blocked_blob() {
-        let plan = ColdPlan {
-            archived: vec![cold_blob(
-                "blobs/b",
-                crate::storage::ObjectAvailability::Archived,
-            )],
-            restoring: vec![cold_blob(
-                "blobs/c",
-                crate::storage::ObjectAvailability::Restoring,
-            )],
-            ..ColdPlan::default()
-        };
-        match preflight_error(&plan) {
-            Some(BluError::ObjectArchived {
-                path,
-                storage_class,
-                access_tier,
-            }) => {
-                assert_eq!(path, PathBuf::from("blobs/b"));
-                assert_eq!(storage_class.as_deref(), Some("INTELLIGENT_TIERING"));
-                assert_eq!(access_tier.as_deref(), Some("DEEP_ARCHIVE_ACCESS"));
-            }
-            other => panic!("expected ObjectArchived, got {other:?}"),
-        }
+    async fn get_full(app: &Router) -> axum::response::Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/testvault/three.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
     }
 
-    #[test]
-    fn preflight_error_prioritizes_errors_over_cold_state() {
-        let plan = ColdPlan {
-            archived: vec![cold_blob(
-                "blobs/a",
-                crate::storage::ObjectAvailability::Archived,
-            )],
-            missing: vec![PathBuf::from("blobs/gone")],
-            errors: vec![(PathBuf::from("blobs/z"), "access denied".into())],
-            ..ColdPlan::default()
-        };
-        match preflight_error(&plan) {
-            Some(BluError::StorageError(msg)) => assert!(msg.contains("access denied"), "{msg}"),
-            other => panic!("expected StorageError, got {other:?}"),
-        }
+    #[tokio::test]
+    async fn range_get_preflights_only_blobs_it_reads() {
+        let (state, original) = three_blob_state("three.bin").await;
+        let lock = Arc::new(OnceLock::new());
+        lock.set(state).unwrap();
+        let app = router_with_state(lock.clone());
 
-        let plan = ColdPlan {
-            archived: vec![cold_blob(
-                "blobs/a",
-                crate::storage::ObjectAvailability::Archived,
-            )],
-            missing: vec![PathBuf::from("blobs/gone")],
-            ..ColdPlan::default()
-        };
-        match preflight_error(&plan) {
-            Some(BluError::StorageFileNotFound { path }) => {
-                assert_eq!(path, PathBuf::from("blobs/gone"));
-            }
-            other => panic!("expected StorageFileNotFound, got {other:?}"),
-        }
+        // Inside blob 0: one HEAD, and a repeat GET is a cache hit.
+        let response = get_range(&app, "bytes=0-99").await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body_bytes(response.into_body()).await, &original[0..100]);
+        assert_eq!(stat_calls(&lock), 1);
+
+        let response = get_range(&app, "bytes=0-99").await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(stat_calls(&lock), 1, "a cached verdict must not re-probe");
+
+        // Inside blob 2: the range never preflights blobs 0 or 1.
+        let response = get_range(&app, "bytes=2000-2099").await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            body_bytes(response.into_body()).await,
+            &original[2000..2100]
+        );
+        assert_eq!(stat_calls(&lock), 2);
+
+        // Full GET adds only the middle blob, then is fully cached.
+        let response = get_full(&app).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_bytes(response.into_body()).await, original);
+        assert_eq!(stat_calls(&lock), 3);
+
+        let response = get_full(&app).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_bytes(response.into_body()).await, original);
+        assert_eq!(stat_calls(&lock), 3, "the full GET is fully cached");
+    }
+
+    #[tokio::test]
+    async fn unsatisfiable_range_is_a_416_without_any_probe() {
+        let (state, _) = three_blob_state("three.bin").await;
+        let lock = Arc::new(OnceLock::new());
+        lock.set(state).unwrap();
+        let app = router_with_state(lock.clone());
+
+        let response = get_range(&app, "bytes=9000-9100").await;
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        let body = body_string(response.into_body()).await;
+        assert!(body.contains("InvalidRange"));
+        assert_eq!(
+            stat_calls(&lock),
+            0,
+            "range parsing must happen before any preflight"
+        );
     }
 
     /// Build a `ServeState` with real blob data. Writes `file_data`
@@ -2119,6 +2140,7 @@ mod test {
             write_mutex: Mutex::new(()),
             flush_timer: Mutex::new(None),
             multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
         };
 
         // Leak the tempdir so the backend and redb files survive.
@@ -2695,6 +2717,7 @@ mod test {
             write_mutex: Mutex::new(()),
             flush_timer: Mutex::new(None),
             multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
         };
         std::mem::forget(tmp);
         let app = test_router(state);
@@ -2974,6 +2997,7 @@ mod test {
             write_mutex: Mutex::new(()),
             flush_timer: Mutex::new(None),
             multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
         };
 
         // Leak the tempdir so the backend and redb files survive.
@@ -3070,6 +3094,7 @@ mod test {
             write_mutex: Mutex::new(()),
             flush_timer: Mutex::new(None),
             multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
         };
 
         std::mem::forget(tmp);
@@ -3639,6 +3664,7 @@ mod test {
             write_mutex: Mutex::new(()),
             flush_timer: Mutex::new(None),
             multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
         };
 
         // Run the flush inline. No debounce timer wait.
@@ -3726,6 +3752,7 @@ mod test {
             write_mutex: Mutex::new(()),
             flush_timer: Mutex::new(None),
             multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
         };
         std::mem::forget(tmp);
         let app = test_router(state);
@@ -3850,6 +3877,7 @@ mod test {
             write_mutex: Mutex::new(()),
             flush_timer: Mutex::new(None),
             multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
         };
         std::mem::forget(tmp);
 
@@ -3945,6 +3973,7 @@ mod test {
             write_mutex: Mutex::new(()),
             flush_timer: Mutex::new(None),
             multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
         };
 
         std::mem::forget(tmp);
@@ -4340,6 +4369,7 @@ mod test {
             write_mutex: Mutex::new(()),
             flush_timer: Mutex::new(None),
             multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
         };
 
         // Run the flush inline.

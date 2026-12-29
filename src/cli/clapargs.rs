@@ -397,7 +397,14 @@ pub struct StatusArgs {
 
 #[allow(missing_docs)]
 #[derive(Parser, Debug, Clone)]
-pub struct DoctorArgs {}
+pub struct DoctorArgs {
+    /// Probe every indexed blob path instead of a bounded sample.
+    ///
+    /// Doctor samples up to 64 blob paths by default so routine runs stay
+    /// cheap on large vaults; `--full` runs the exhaustive concurrent probe.
+    #[arg(long)]
+    pub full: bool,
+}
 
 #[allow(missing_docs)]
 #[derive(Parser, Debug, Clone)]

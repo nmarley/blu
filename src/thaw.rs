@@ -88,6 +88,65 @@ impl ColdPlan {
             && self.missing.is_empty()
             && self.errors.is_empty()
     }
+
+    /// Move blobs whose restore job was just requested into `restoring`.
+    ///
+    /// S3 accepts a RestoreObject request immediately but keeps reporting
+    /// the object as archived until the job advances, so re-probing the
+    /// whole blob set after `initiate_thaw` costs a HEAD per blob for no
+    /// new information. Applying the initiation result in memory keeps the
+    /// plan truthful without that second pass. `init.initiated` is sorted,
+    /// so the membership test is a binary search.
+    pub fn mark_initiated(&mut self, init: &ThawInitResult) {
+        if init.initiated.is_empty() {
+            return;
+        }
+
+        let mut still_archived = Vec::with_capacity(self.archived.len());
+        for mut cold in std::mem::take(&mut self.archived) {
+            if init.initiated.binary_search(&cold.path).is_ok() {
+                cold.stat.availability = ObjectAvailability::Restoring;
+                if cold.stat.restore_header.is_none() {
+                    cold.stat.restore_header = Some("ongoing-request=\"true\"".to_string());
+                }
+                self.restoring.push(cold);
+            } else {
+                still_archived.push(cold);
+            }
+        }
+
+        self.archived = still_archived;
+        self.restoring.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+
+    /// Absorb a fresh classification of the still-blocked paths.
+    ///
+    /// Blobs that became readable are appended to the already-readable
+    /// sets; blocked, missing, and error sets are replaced by the poll.
+    fn absorb_poll(&mut self, fresh: ColdPlan) {
+        self.available.extend(fresh.available);
+        self.available.sort();
+        self.restored.extend(fresh.restored);
+        self.restored.sort_by(|a, b| a.path.cmp(&b.path));
+        self.archived = fresh.archived;
+        self.restoring = fresh.restoring;
+        self.missing = fresh.missing;
+        self.errors = fresh.errors;
+    }
+
+    /// Paths that still need probing: everything blocked or errored.
+    fn pending_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self
+            .archived
+            .iter()
+            .chain(self.restoring.iter())
+            .map(|cold| cold.path.clone())
+            .chain(self.errors.iter().map(|(path, _)| path.clone()))
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
 }
 
 /// Select file content hashes from `plain` matching `selection`.
@@ -411,33 +470,96 @@ impl PollBackoff {
     }
 }
 
-/// Re-classify `blob_paths` until none are blocked, or `timeout` elapses.
+/// Fail-fast error for blobs that waiting cannot bring back.
+fn missing_blobs_error(missing: &[PathBuf]) -> BluError {
+    BluError::StorageError(format!(
+        "{} blob(s) missing from backend (e.g. {}); cannot wait for \
+         objects that do not exist",
+        missing.len(),
+        missing[0].display(),
+    ))
+}
+
+/// Deadline error naming what the last poll still saw.
 ///
-/// Returns the final cold plan. When `timeout` is `None`, polls until
-/// readable or the process is interrupted. Missing blobs are terminal
-/// (waiting cannot bring them back), and a run of consecutive polls
-/// with stat errors bails out instead of looping forever. `backoff`
-/// spaces out classification passes (see [`PollBackoff`]).
-pub async fn wait_until_readable(
+/// Includes the stat error count so an errors-only wait that ran out of
+/// time does not read like an empty plan.
+fn timeout_error(plan: &ColdPlan) -> BluError {
+    let mut detail = format!(
+        "{} archived, {} still restoring",
+        plan.archived.len(),
+        plan.restoring.len(),
+    );
+    if !plan.errors.is_empty() {
+        detail.push_str(&format!(", {} stat error(s)", plan.errors.len()));
+    }
+    BluError::StorageError(format!(
+        "timed out waiting for blob(s) to become readable ({detail})"
+    ))
+}
+
+/// Poll a cold plan until none of its blobs are blocked, or `timeout` elapses.
+///
+/// Only the still-blocked and errored paths are re-classified, so blobs
+/// that already answered readable are never probed again. `sleep_first`
+/// covers the case where a restore job was just requested: probing
+/// immediately would only report the same archive state. The deadline is
+/// enforced before every sleep and before every probe, and a sleep is
+/// capped at the remaining time, so a multi-hour backoff can never outlive
+/// a shorter timeout. When `timeout` is `None`, polls until readable or the
+/// process is interrupted. Missing blobs are terminal, and a run of
+/// consecutive polls with stat errors bails out instead of looping forever
+/// (see [`PollBackoff`]).
+pub async fn wait_for_plan(
     backend: &BackendKind,
-    blob_paths: &[PathBuf],
+    mut plan: ColdPlan,
+    sleep_first: bool,
     mut backoff: PollBackoff,
     timeout: Option<std::time::Duration>,
 ) -> Result<ColdPlan, BluError> {
-    let started = std::time::Instant::now();
-    let mut error_polls = 0u32;
-    loop {
-        let plan = classify_blobs(backend, blob_paths).await?;
+    if !plan.missing.is_empty() {
+        return Err(missing_blobs_error(&plan.missing));
+    }
+    if plan.blocked_count() == 0 && plan.errors.is_empty() {
+        return Ok(plan);
+    }
 
-        if !plan.missing.is_empty() {
-            return Err(BluError::StorageError(format!(
-                "{} blob(s) missing from backend (e.g. {}); cannot wait for \
-                 objects that do not exist",
-                plan.missing.len(),
-                plan.missing[0].display(),
-            )));
+    let deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
+    let mut error_polls = 0u32;
+    let mut first_iteration = true;
+    loop {
+        let remaining = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(timeout_error(&plan));
+                }
+                Some(remaining)
+            }
+            None => None,
+        };
+
+        if !first_iteration || sleep_first {
+            let interval = backoff.next_interval();
+            tokio::time::sleep(remaining.map_or(interval, |left| interval.min(left))).await;
+        }
+        first_iteration = false;
+
+        // A capped sleep can land exactly on the deadline, so re-check
+        // before probing: no HEAD may be issued at or after the deadline.
+        if let Some(dl) = deadline {
+            if tokio::time::Instant::now() >= dl {
+                return Err(timeout_error(&plan));
+            }
         }
 
+        let pending = plan.pending_paths();
+        let fresh = classify_blobs(backend, &pending).await?;
+        plan.absorb_poll(fresh);
+
+        if !plan.missing.is_empty() {
+            return Err(missing_blobs_error(&plan.missing));
+        }
         if plan.blocked_count() == 0 && plan.errors.is_empty() {
             return Ok(plan);
         }
@@ -456,19 +578,21 @@ pub async fn wait_until_readable(
                 )));
             }
         }
-
-        if let Some(limit) = timeout {
-            if started.elapsed() >= limit {
-                return Err(BluError::StorageError(format!(
-                    "timed out waiting for {} archived blob(s) to become readable \
-                     ({} still restoring)",
-                    plan.archived.len(),
-                    plan.restoring.len(),
-                )));
-            }
-        }
-        tokio::time::sleep(backoff.next_interval()).await;
     }
+}
+
+/// Classify `blob_paths` once, then poll until none are blocked.
+///
+/// The initial pass is the only time the whole set is probed; later polls
+/// re-check only the paths that are still blocked. See [`wait_for_plan`].
+pub async fn wait_until_readable(
+    backend: &BackendKind,
+    blob_paths: &[PathBuf],
+    backoff: PollBackoff,
+    timeout: Option<std::time::Duration>,
+) -> Result<ColdPlan, BluError> {
+    let initial = classify_blobs(backend, blob_paths).await?;
+    wait_for_plan(backend, initial, true, backoff, timeout).await
 }
 
 /// True when availability blocks an immediate GET.
@@ -769,6 +893,221 @@ mod test {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("missing"), "{err}");
+    }
+
+    fn cold_blob(path: PathBuf, availability: ObjectAvailability) -> ColdBlob {
+        ColdBlob {
+            stat: ObjectStat {
+                path: path.clone(),
+                storage_class: Some("GLACIER".into()),
+                archive_status: Some("DEEP_ARCHIVE_ACCESS".into()),
+                availability,
+                restore_header: None,
+                content_length: None,
+            },
+            path,
+        }
+    }
+
+    fn fast_backoff() -> PollBackoff {
+        PollBackoff::new(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(4),
+        )
+    }
+
+    #[test]
+    fn mark_initiated_keeps_plan_truthful_without_a_new_poll() {
+        let mut plan = ColdPlan {
+            archived: vec![
+                cold_blob(blob_path_for("b"), ObjectAvailability::Archived),
+                cold_blob(blob_path_for("a"), ObjectAvailability::Archived),
+            ],
+            ..ColdPlan::default()
+        };
+
+        // Nothing initiated: the plan is untouched.
+        let empty = ThawInitResult::default();
+        plan.mark_initiated(&empty);
+        assert_eq!(plan.archived.len(), 2);
+        assert!(plan.restoring.is_empty());
+
+        let init = ThawInitResult {
+            initiated: vec![blob_path_for("a")],
+            ..ThawInitResult::default()
+        };
+        plan.mark_initiated(&init);
+
+        assert_eq!(plan.archived.len(), 1);
+        assert_eq!(plan.archived[0].path, blob_path_for("b"));
+        assert_eq!(plan.restoring.len(), 1);
+        assert_eq!(plan.restoring[0].path, blob_path_for("a"));
+        assert_eq!(
+            plan.restoring[0].stat.availability,
+            ObjectAvailability::Restoring
+        );
+        assert_eq!(
+            plan.restoring[0].stat.restore_header.as_deref(),
+            Some("ongoing-request=\"true\"")
+        );
+        assert_eq!(plan.blocked_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn wait_for_plan_readable_plan_issues_no_head() {
+        let datadir = tempdir().unwrap();
+        let local = Local::new(datadir.path());
+        let backend = BackendKind::Local(local.clone());
+        let path = blob_path_for("local-blob");
+        backend
+            .write_data(&hash_of("local-blob"), b"payload".to_vec())
+            .await
+            .unwrap();
+
+        let plan = classify_blobs(&backend, std::slice::from_ref(&path))
+            .await
+            .unwrap();
+        assert!(plan.all_readable());
+
+        let before = local.stat_calls();
+        let plan = wait_for_plan(&backend, plan, true, fast_backoff(), None)
+            .await
+            .unwrap();
+        assert!(plan.all_readable());
+        assert_eq!(plan.available, vec![path]);
+        assert_eq!(
+            local.stat_calls(),
+            before,
+            "an all-readable plan must not issue another HEAD"
+        );
+    }
+
+    /// A timeout shorter than the poll interval must cap the sleep and
+    /// must never issue a probe at or after the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_plan_timeout_shorter_than_backoff_never_oversleeps_or_probes() {
+        use std::time::Duration;
+
+        let datadir = tempdir().unwrap();
+        let local = Local::new(datadir.path());
+        let backend = BackendKind::Local(local.clone());
+        let blocked = blob_path_for("blocked-blob");
+        backend
+            .write_data(&hash_of("blocked-blob"), b"payload".to_vec())
+            .await
+            .unwrap();
+
+        let stat = backend.stat_object(&blocked).await.unwrap();
+        let plan = ColdPlan {
+            restoring: vec![ColdBlob {
+                path: blocked,
+                stat: ObjectStat {
+                    availability: ObjectAvailability::Restoring,
+                    ..stat
+                },
+            }],
+            ..ColdPlan::default()
+        };
+        let before = local.stat_calls();
+
+        let backoff = PollBackoff::new(Duration::from_secs(300), Duration::from_secs(300));
+        let started = tokio::time::Instant::now();
+        let err = wait_for_plan(&backend, plan, true, backoff, Some(Duration::from_secs(10)))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(10),
+            "the 300s backoff must be capped at the 10s deadline"
+        );
+        assert_eq!(
+            local.stat_calls(),
+            before,
+            "no HEAD may be issued at or after the deadline"
+        );
+    }
+
+    /// A zero timeout rejects a blocked plan without sleeping or probing.
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_plan_zero_timeout_fails_immediately() {
+        use std::time::Duration;
+
+        let datadir = tempdir().unwrap();
+        let local = Local::new(datadir.path());
+        let backend = BackendKind::Local(local.clone());
+        let blocked = blob_path_for("blocked-blob");
+        backend
+            .write_data(&hash_of("blocked-blob"), b"payload".to_vec())
+            .await
+            .unwrap();
+
+        let stat = backend.stat_object(&blocked).await.unwrap();
+        let plan = ColdPlan {
+            restoring: vec![ColdBlob {
+                path: blocked,
+                stat: ObjectStat {
+                    availability: ObjectAvailability::Restoring,
+                    ..stat
+                },
+            }],
+            ..ColdPlan::default()
+        };
+        let before = local.stat_calls();
+
+        let started = tokio::time::Instant::now();
+        let err = wait_for_plan(&backend, plan, true, fast_backoff(), Some(Duration::ZERO))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(local.stat_calls(), before, "a zero timeout must not probe");
+    }
+
+    #[tokio::test]
+    async fn wait_for_plan_polls_only_blocked_paths() {
+        let datadir = tempdir().unwrap();
+        let local = Local::new(datadir.path());
+        let backend = BackendKind::Local(local.clone());
+        let readable = blob_path_for("readable-blob");
+        let blocked = blob_path_for("blocked-blob");
+        for label in ["readable-blob", "blocked-blob"] {
+            backend
+                .write_data(&hash_of(label), b"payload".to_vec())
+                .await
+                .unwrap();
+        }
+
+        // A plan where one blob is readable and one is still restoring.
+        let stat = backend.stat_object(&blocked).await.unwrap();
+        let plan = ColdPlan {
+            available: vec![readable.clone()],
+            restoring: vec![ColdBlob {
+                path: blocked.clone(),
+                stat: ObjectStat {
+                    availability: ObjectAvailability::Restoring,
+                    ..stat
+                },
+            }],
+            ..ColdPlan::default()
+        };
+
+        let before = local.stat_calls();
+        let plan = wait_for_plan(&backend, plan, false, fast_backoff(), None)
+            .await
+            .unwrap();
+
+        assert!(plan.all_readable());
+        let mut expected = vec![readable, blocked];
+        expected.sort();
+        assert_eq!(plan.available, expected);
+        assert_eq!(
+            local.stat_calls() - before,
+            1,
+            "the readable blob must never be re-probed"
+        );
     }
 
     #[test]
