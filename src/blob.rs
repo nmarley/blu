@@ -2458,4 +2458,93 @@ mod test {
         let got = reader.get_bytes(&blob.locations[later]).await.unwrap();
         assert_eq!(got, blob.chunks[later], "later chunk mismatch after retry");
     }
+
+    /// The 64 MiB acceptance case for v3 prefix reads.
+    ///
+    /// Writes one 64 MiB incompressible blob through the normal seal path
+    /// (128 x 512 KiB chunks, so the whole `BlobBuffer` capacity lands in a
+    /// single blob), then reads every chunk back sequentially through one
+    /// [`EncBlobReader`]. A reader that re-fetched the growing prefix would
+    /// move roughly 4.1 GiB here; the assertion is that the whole sequential
+    /// pass moves no more than the blob's ciphertext, with every chunk
+    /// compared byte for byte.
+    #[tokio::test]
+    #[ignore = "reads a 64 MiB blob; run in release with --ignored --nocapture"]
+    async fn v3_64mib_sequential_transfer() {
+        const CHUNK_LEN: usize = DEFAULT_SEGMENT_SIZE;
+        const CHUNKS: usize = 128;
+        const SEED: u64 = 0x5eed_64b1_0000_0001;
+
+        let datadir = tempdir().unwrap();
+        let local = Local::new(&datadir);
+        let backend = BackendKind::Local(local.clone());
+        let keys = test_keys();
+        let seed_for = |i: usize| SEED ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+
+        let mut idx = BlobIndex::new();
+        let mut buf = BlobBuffer::new(&backend, keys.clone());
+        let mut hashes = Vec::with_capacity(CHUNKS);
+        for i in 0..CHUNKS {
+            // Each chunk is dropped after packing; the expected bytes are
+            // regenerated from the seed during verification.
+            let mut chunk = pseudo_random_bytes(seed_for(i), CHUNK_LEN);
+            hashes.push(Hash::from(hash::multihash(&chunk).to_bytes()));
+            buf.add_chunk(&mut chunk, &mut idx).await.unwrap();
+        }
+        buf.finalize(&mut idx).await.unwrap();
+        drop(buf);
+
+        assert_eq!(
+            idx.count_blob_files(),
+            1,
+            "128 x {CHUNK_LEN} chunk(s) must seal into exactly one blob"
+        );
+        let mut paths: Vec<PathBuf> = idx.path_index.keys().cloned().collect();
+        assert_eq!(paths.len(), 1, "test needs exactly one blob path");
+        let path = paths.pop().expect("checked for one blob path");
+
+        let whole = local.read_data(&path).await.unwrap();
+        assert_eq!(
+            v3format::peek_version(&whole),
+            Some(v3format::FORMAT_VERSION_V3),
+            "the seal path must produce a v3 blob"
+        );
+        let whole_blob_len = whole.len() as u64;
+        drop(whole);
+        assert!(
+            whole_blob_len >= 64 * 1024 * 1024,
+            "test needs at least a 64 MiB ciphertext, got {} bytes",
+            whole_blob_len
+        );
+
+        let baseline = local.bytes_read();
+        let reader = EncBlobReader::new(keys.clone(), backend.clone());
+        let started = std::time::Instant::now();
+        for (i, chunk_hash) in hashes.iter().enumerate() {
+            let expected = pseudo_random_bytes(seed_for(i), CHUNK_LEN);
+            let location = idx.get_block_location_ref(chunk_hash).unwrap();
+            let got = reader.get_bytes(&location).await.unwrap();
+            assert_eq!(got, expected, "chunk {} round-trip mismatch", i);
+        }
+        let elapsed = started.elapsed();
+        let fetched = local.bytes_read() - baseline;
+
+        println!(
+            "v3 64 MiB sequential transfer: ciphertext={} bytes, fetched={} bytes, \
+             ratio={:.4}x, chunks={}, elapsed={:?}",
+            whole_blob_len,
+            fetched,
+            fetched as f64 / whole_blob_len as f64,
+            CHUNKS,
+            elapsed,
+        );
+
+        assert!(fetched > 0, "sequential read fetched nothing");
+        assert!(
+            fetched <= whole_blob_len,
+            "sequential read fetched {} bytes for a {} byte blob: the prefix was re-fetched",
+            fetched,
+            whole_blob_len
+        );
+    }
 }
