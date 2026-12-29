@@ -516,16 +516,15 @@ async fn reclaim_dead_blobs(state: &ServeState, blobs_dead: &[std::path::PathBuf
     }
 }
 
-/// Fetch all chunk data for a `FileRef`, in chunk order, and
-/// concatenate into a single `Vec<u8>`.
+/// Build a streaming response body for a full-file GET.
 ///
 /// This is the serve read path: path -> FileRef -> chunks ->
-/// BlobBlockLocation -> EncBlobReader::get_bytes -> concatenate.
-/// The `EncBlobReader` LRU cache makes sequential reads efficient
-/// (chunks from the same blob share a cache entry).
-/// Build a streaming response body for a full-file GET. A background
-/// task fetches chunk data one at a time from the storage backend
-/// and sends each through a bounded mpsc channel; the channel's
+/// BlobBlockLocation -> EncBlobReader::get_bytes. The `EncBlobReader`
+/// LRU cache makes sequential reads efficient (chunks from the same
+/// blob share a cache entry).
+///
+/// A background task fetches chunk data one at a time from the storage
+/// backend and sends each through a bounded mpsc channel; the channel's
 /// receiver is wrapped as a stream and consumed by `StreamBody`.
 ///
 /// This keeps peak memory bounded by the chunk size (plus the
@@ -573,48 +572,77 @@ fn streaming_file_body(
 }
 
 /// Fetch only the byte range `[start, end)` (0-indexed, end exclusive)
-/// from a file, fetching only the chunks that overlap the range.
+/// from a file, without ever materializing the whole file or the whole
+/// range.
 ///
-/// Computes cumulative chunk offsets to find overlapping chunks via
-/// binary search, fetches each, and slices the requested bytes from
-/// the reassembled data.
-async fn fetch_range_bytes(
-    fileref: &FileRef,
-    redb: &RedbStore,
-    blob_reader: &EncBlobReader,
+/// The background task walks `fileref.chunkmetas` tracking cumulative
+/// offsets, skips chunks that end at or before `start`, stops once a
+/// chunk starts at or after `end`, and fetches only the overlapping
+/// chunks. Each fetched chunk is sliced to its overlapping window and
+/// sent through the same bounded channel pattern as
+/// [`streaming_file_body`], so peak memory is one chunk plus the
+/// `EncBlobReader` cache. If the client disconnects, the receiver drops
+/// and the task stops fetching.
+fn streaming_range_body(
+    fileref: FileRef,
+    redb: Arc<RedbStore>,
+    blob_reader: Arc<EncBlobReader>,
     start: u64,
     end: u64,
-) -> Result<Vec<u8>, BluError> {
-    let mut buf = Vec::with_capacity((end - start) as usize);
-    let mut offset: u64 = 0;
-    for chunkmeta in &fileref.chunkmetas {
-        let chunk_start = offset;
-        let chunk_end = offset + chunkmeta.size as u64;
-        offset = chunk_end;
+) -> tokio_stream::wrappers::ReceiverStream<Result<Bytes, BluError>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        let mut offset: u64 = 0;
+        for chunkmeta in &fileref.chunkmetas {
+            let chunk_start = offset;
+            let chunk_end = offset + chunkmeta.size as u64;
+            offset = chunk_end;
 
-        // Skip chunks entirely before the requested range.
-        if chunk_end <= start {
-            continue;
+            // Skip chunks entirely before the requested range.
+            if chunk_end <= start {
+                continue;
+            }
+            // Stop once we're past the requested range.
+            if chunk_start >= end {
+                break;
+            }
+
+            let location = match redb.get_blob_location(&chunkmeta.hash) {
+                Ok(Some(loc)) => loc,
+                Ok(None) => {
+                    let _ = tx
+                        .send(Err(BluError::BlockNotFound {
+                            hash: chunkmeta.hash.to_string(),
+                        }))
+                        .await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            };
+            match blob_reader.get_bytes(&location).await {
+                Ok(chunk) => {
+                    let slice_start = start.saturating_sub(chunk_start) as usize;
+                    let slice_end =
+                        end.saturating_sub(chunk_start).min(chunk.len() as u64) as usize;
+                    if slice_start >= slice_end {
+                        continue;
+                    }
+                    let window = Bytes::from(chunk).slice(slice_start..slice_end);
+                    if tx.send(Ok(window)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
         }
-        // Stop once we're past the requested range.
-        if chunk_start >= end {
-            break;
-        }
-
-        let location =
-            redb.get_blob_location(&chunkmeta.hash)?
-                .ok_or_else(|| BluError::BlockNotFound {
-                    hash: chunkmeta.hash.to_string(),
-                })?;
-        let chunk = blob_reader.get_bytes(&location).await?;
-
-        // Slice the overlapping portion.
-        let slice_start = start.saturating_sub(chunk_start) as usize;
-        let slice_end = (end - chunk_start) as usize;
-        let slice_end = slice_end.min(chunk.len());
-        buf.extend_from_slice(&chunk[slice_start..slice_end]);
-    }
-    Ok(buf)
+    });
+    tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
 /// Parsed byte range from an HTTP `Range` header.
@@ -838,20 +866,13 @@ async fn get_object_handler(
         }
 
         Some(r) => {
-            let data =
-                match fetch_range_bytes(&fileref, &s.redb, &s.blob_reader, r.start, r.end).await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        return read_error_response(&e).into_response();
-                    }
-                };
-
+            let range_len = r.end - r.start;
             let content_range = format!("bytes {}-{}/{}", r.start, r.end - 1, total);
 
             let mut response_headers = HeaderMap::new();
             response_headers.insert(
                 header::CONTENT_LENGTH,
-                data.len().to_string().parse().unwrap(),
+                range_len.to_string().parse().unwrap(),
             );
             response_headers.insert(
                 header::CONTENT_TYPE,
@@ -861,12 +882,14 @@ async fn get_object_handler(
             response_headers.insert(header::ETAG, etag.parse().unwrap());
             response_headers.insert(header::CONTENT_RANGE, content_range.parse().unwrap());
 
-            (
-                StatusCode::PARTIAL_CONTENT,
-                response_headers,
-                axum::body::Body::from(data),
-            )
-                .into_response()
+            let body = axum::body::Body::from_stream(streaming_range_body(
+                fileref,
+                s.redb.clone(),
+                s.blob_reader.clone(),
+                r.start,
+                r.end,
+            ));
+            (StatusCode::PARTIAL_CONTENT, response_headers, body).into_response()
         }
     }
 }
@@ -1282,22 +1305,38 @@ async fn delete_object_handler(
     }
 }
 
-/// Dump redb state to the on-disk indexes and push them to the
-/// backend. Acquires `write_mutex` so it does not race with in-flight
-/// writes. Shared by the debounce task ([`schedule_flush`]) and the
-/// graceful-shutdown final flush.
+/// Dump redb state to the on-disk indexes, publish them, then reload the
+/// merged result back into redb. Acquires `write_mutex` so it does not
+/// race with in-flight writes. Shared by the debounce task
+/// ([`schedule_flush`]) and the graceful-shutdown final flush.
 ///
 /// Reads redb (no write transaction needed), constructs
 /// `(PlainIndex, BlobIndex, TagIndex)` via
 /// [`RedbStore::dump_to_indexes`], writes each to `cfg.idxdir()`, then
-/// calls [`Config::push_indexes`] to upload the encrypted files.
+/// calls [`push_indexes_or_fail`](crate::cli::helpers::push_indexes_or_fail)
+/// to merge remote indexes and upload the encrypted files.
+///
+/// The publish step merges concurrent peer changes into the local
+/// indexes, so the final reload matters: redb must be rebuilt from the
+/// merged indexes while `write_mutex` is still held, otherwise remote
+/// additions are visible on the backend but not to this daemon.
 async fn flush_indexes(state: &ServeState) -> Result<(), BluError> {
     let _guard = state.write_mutex.lock().await;
     let (plain, blob, tag) = state.redb.dump_to_indexes()?;
     state.cfg.write_plain_index(&plain, &state.keys)?;
     state.cfg.write_blob_index(&blob, &state.keys)?;
     state.cfg.write_tag_index(&tag, &state.keys)?;
-    state.cfg.push_indexes(&state.backend).await?;
+    crate::cli::helpers::push_indexes_or_fail(&state.cfg, &state.keys, None, Some(&state.backend))
+        .await?;
+
+    // Adopt whatever the merge produced: local writes plus any peer
+    // additions, with tombstones applied. Still under `write_mutex`.
+    let merged_plain = state.cfg.load_plain_index_or_default(&state.keys);
+    let merged_blob = state.cfg.load_blob_index_or_default(&state.keys);
+    let merged_tag = state.cfg.load_tag_index_or_default(&state.keys);
+    state
+        .redb
+        .populate_from_indexes(&merged_plain, &merged_blob, &merged_tag)?;
     Ok(())
 }
 
@@ -1751,6 +1790,12 @@ mod test {
     fn test_router(state: ServeState) -> Router {
         let lock = Arc::new(OnceLock::new());
         lock.set(state).unwrap();
+        router_with_state(lock)
+    }
+
+    /// Build a router over an existing state slot, so a test can reach
+    /// the same `ServeState` after the router has handled requests.
+    fn router_with_state(lock: Arc<OnceLock<ServeState>>) -> Router {
         Router::new()
             .route("/_health", get(health_handler))
             .route("/", get(list_buckets_handler))
@@ -1764,6 +1809,76 @@ mod test {
                     .delete(delete_object_handler),
             )
             .with_state(lock)
+    }
+
+    /// Build a `ServeState` whose `cfg.basedir` is `base` and whose redb
+    /// is populated from `plain`, sharing `keys` and `backend`. Used by
+    /// the flush tests, which need a local index directory separate from
+    /// the backend's.
+    fn state_for_flush(
+        base: &std::path::Path,
+        plain: &PlainIndex,
+        keys: &DekProvider,
+        backend: &BackendKind,
+    ) -> ServeState {
+        std::fs::create_dir_all(base.join(".blu")).unwrap();
+        let store = RedbStore::open(&base.join(".blu/local.redb")).unwrap();
+        store
+            .populate_from_indexes(plain, &BlobIndex::new(), &TagIndex::new())
+            .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.set_basedir(base.to_path_buf());
+
+        ServeState {
+            redb: Arc::new(store),
+            bucket_name: "testvault".to_string(),
+            index_updated_at: chrono::Utc
+                .timestamp_opt(1718774400, 0)
+                .unwrap()
+                .naive_utc(),
+            blob_reader: Arc::new(EncBlobReader::new(keys.clone(), backend.clone())),
+            cfg,
+            keys: keys.clone(),
+            backend: backend.clone(),
+            write_mutex: Mutex::new(()),
+            flush_timer: Mutex::new(None),
+            multipart_uploads: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Decrypt the catalog currently published on `backend`, using a
+    /// throwaway local directory so the caller's local indexes are left
+    /// alone.
+    async fn remote_catalog(
+        backend: &BackendKind,
+        keys: &DekProvider,
+        scratch: std::path::PathBuf,
+    ) -> (PlainIndex, BlobIndex, TagIndex) {
+        let mut probe = Config::default();
+        probe.set_basedir(scratch);
+        probe.pull_indexes(backend).await.unwrap();
+        (
+            probe.load_plain_index_or_default(keys),
+            probe.load_blob_index_or_default(keys),
+            probe.load_tag_index_or_default(keys),
+        )
+    }
+
+    /// Publish a catalog to `backend` from a scratch directory, standing
+    /// in for a peer device that pushed while this daemon was running.
+    async fn seed_remote_catalog(
+        base: std::path::PathBuf,
+        plain: &PlainIndex,
+        keys: &DekProvider,
+        backend: &BackendKind,
+    ) {
+        let mut cfg = Config::default();
+        cfg.set_basedir(base);
+        cfg.write_plain_index(plain, keys).unwrap();
+        cfg.write_blob_index(&BlobIndex::new(), keys).unwrap();
+        cfg.write_tag_index(&TagIndex::new(), keys).unwrap();
+        cfg.push_indexes(backend).await.unwrap();
     }
 
     /// Build a router with an empty (not-yet-ready) state slot.
@@ -4558,6 +4673,234 @@ mod test {
                 .get("stale-id")
                 .is_none(),
             "stale upload should be removed"
+        );
+    }
+
+    /// A flush must publish the merged catalog, not just the local view:
+    /// a peer file that landed on the backend while this daemon was
+    /// running has to survive the push, and the local redb has to adopt
+    /// it. Tombstones from either side must survive too, so a flush
+    /// never resurrects a delete.
+    #[tokio::test]
+    async fn flush_indexes_merges_peer_additions_and_keeps_tombstones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = BackendKind::Local(Local::new(tmp.path().join("remote")));
+        let keys = DekProvider::Local {
+            kek: crate::keys::kek::Kek::generate(),
+            kek_version: 0,
+        };
+
+        // Peer state: a file this daemon has never seen, plus a
+        // tombstone for content it has never seen either.
+        let peer_hash = Hash::from(hash::multihash(b"peer-file").to_bytes());
+        let peer_dead = Hash::from(hash::multihash(b"peer-tombstone").to_bytes());
+        let mut peer_plain = PlainIndex::new_empty();
+        peer_plain.files.insert(
+            peer_hash.clone(),
+            FileRef {
+                chunkmetas: vec![],
+                paths: HashSet::from([PathBuf::from("peer.txt")]),
+            },
+        );
+        peer_plain
+            .file_times
+            .insert(peer_hash.clone(), 1_700_000_000);
+        peer_plain
+            .deleted_files
+            .insert(peer_dead.clone(), 1_700_000_050);
+        seed_remote_catalog(tmp.path().join("seedvault"), &peer_plain, &keys, &backend).await;
+
+        // Local state: one local file and one local tombstone.
+        let local_hash = Hash::from(hash::multihash(b"local-file").to_bytes());
+        let local_dead = Hash::from(hash::multihash(b"local-tombstone").to_bytes());
+        let mut local_plain = PlainIndex::new_empty();
+        local_plain.files.insert(
+            local_hash.clone(),
+            FileRef {
+                chunkmetas: vec![],
+                paths: HashSet::from([PathBuf::from("local.txt")]),
+            },
+        );
+        local_plain
+            .file_times
+            .insert(local_hash.clone(), 1_700_000_100);
+        local_plain
+            .deleted_files
+            .insert(local_dead.clone(), 1_700_000_150);
+
+        let state = state_for_flush(
+            &tmp.path().join("localvault"),
+            &local_plain,
+            &keys,
+            &backend,
+        );
+
+        flush_indexes(&state).await.unwrap();
+
+        // The backend catalog holds both sides' files and both sides'
+        // tombstones.
+        let (remote_plain, _, _) = remote_catalog(&backend, &keys, tmp.path().join("probe")).await;
+        assert!(
+            remote_plain.files.contains_key(&peer_hash),
+            "peer file must survive the local flush"
+        );
+        assert!(
+            remote_plain.files.contains_key(&local_hash),
+            "local file must reach the backend"
+        );
+        assert_eq!(
+            remote_plain.deleted_files.get(&peer_dead),
+            Some(&1_700_000_050),
+            "peer tombstone must survive the local flush"
+        );
+        assert_eq!(
+            remote_plain.deleted_files.get(&local_dead),
+            Some(&1_700_000_150),
+            "local tombstone must reach the backend"
+        );
+
+        // This daemon now serves the peer file too.
+        assert!(
+            state
+                .redb
+                .get_file_hash_by_path("peer.txt")
+                .unwrap()
+                .is_some(),
+            "redb must adopt peer additions during the flush"
+        );
+        assert!(state
+            .redb
+            .get_file_hash_by_path("local.txt")
+            .unwrap()
+            .is_some());
+    }
+
+    /// A `DELETE` served locally, then flushed, must remove the object
+    /// from the backend catalog even when the backend still lists it.
+    /// The tombstone is what makes the delete stick.
+    #[tokio::test]
+    async fn delete_then_flush_propagates_tombstone_to_backend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = BackendKind::Local(Local::new(tmp.path().join("remote")));
+        let keys = DekProvider::Local {
+            kek: crate::keys::kek::Kek::generate(),
+            kek_version: 0,
+        };
+
+        let doomed_hash = Hash::from(hash::multihash(b"doomed-file").to_bytes());
+        let add_ts: i64 = 1_700_000_000;
+        let mut plain = PlainIndex::new_empty();
+        plain.files.insert(
+            doomed_hash.clone(),
+            FileRef {
+                chunkmetas: vec![],
+                paths: HashSet::from([PathBuf::from("doomed.txt")]),
+            },
+        );
+        plain.file_times.insert(doomed_hash.clone(), add_ts);
+
+        // The backend still lists the file when the delete happens.
+        seed_remote_catalog(tmp.path().join("seedvault"), &plain, &keys, &backend).await;
+
+        let state = state_for_flush(&tmp.path().join("localvault"), &plain, &keys, &backend);
+        let lock = Arc::new(OnceLock::new());
+        lock.set(state).unwrap();
+        let app = router_with_state(lock.clone());
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/testvault/doomed.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let state = lock.get().expect("state stays ready");
+        flush_indexes(state).await.unwrap();
+
+        let (remote_plain, _, _) = remote_catalog(&backend, &keys, tmp.path().join("probe")).await;
+        assert!(
+            !remote_plain.files.contains_key(&doomed_hash),
+            "the deleted file must be gone from the backend catalog"
+        );
+        let del_ts = remote_plain
+            .deleted_files
+            .get(&doomed_hash)
+            .copied()
+            .expect("the tombstone must reach the backend");
+        assert!(
+            del_ts >= add_ts,
+            "tombstone {del_ts} must not be older than the add time {add_ts}"
+        );
+
+        // The local store served the delete and reloaded the merged
+        // result without resurrecting the file.
+        assert!(state
+            .redb
+            .get_file_hash_by_path("doomed.txt")
+            .unwrap()
+            .is_none());
+        assert!(state.redb.get_fileref(&doomed_hash).unwrap().is_none());
+    }
+
+    /// A multi-chunk file served through an open-ended range must
+    /// stream the exact tail: the response carries the precise
+    /// `Content-Length` and `Content-Range`, and the body is stitched
+    /// across the chunk boundary that the range spans.
+    #[tokio::test]
+    async fn get_object_open_ended_range_streams_across_chunks() {
+        let state = empty_state();
+        let app = test_router(state);
+
+        // 600_000 bytes spans two chunks (512 KiB = 524_288 bytes).
+        let file_data: Vec<u8> = (0..600_000).map(|i| (i % 251) as u8).collect();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/testvault/tail.bin")
+                    .body(Body::from(file_data.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Start inside the first chunk so the window covers the tail of
+        // chunk one and all of chunk two.
+        let start: u64 = 500_000;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/testvault/tail.bin")
+                    .header("Range", format!("bytes={start}-"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "100000"
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 500000-599999/600000"
+        );
+
+        let body = body_bytes(response.into_body()).await;
+        assert_eq!(body.len(), 100_000);
+        assert_eq!(
+            body,
+            &file_data[start as usize..],
+            "streamed range must match the file tail across the chunk boundary"
         );
     }
 

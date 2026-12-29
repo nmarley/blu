@@ -6,7 +6,7 @@
 //! not pin hundreds of megabytes of deserialized HashMaps in resident
 //! memory.
 //!
-//! Four tables map directly onto the existing index types:
+//! Seven tables map directly onto the existing index types:
 //!
 //! | Table | Key | Value | Source |
 //! |-------|-----|-------|--------|
@@ -14,6 +14,14 @@
 //! | `file_index` | file hash bytes (`&[u8]`) | `FileRef` CBOR (`&[u8]`) | `PlainIndex::files` |
 //! | `blob_index` | chunk hash bytes (`&[u8]`) | `BlobBlockLocation` CBOR (`&[u8]`) | `BlobIndex::map` |
 //! | `tag_index` | tag string (`&str`) | `HashSet<Hash>` CBOR (`&[u8]`) | `TagIndex::tag_files` |
+//! | `block_index` | chunk hash bytes (`&[u8]`) | `BlockRef` CBOR (`&[u8]`) | `PlainIndex::blocks` |
+//! | `file_times` | file hash bytes (`&[u8]`) | Unix seconds (`i64`) | `PlainIndex::file_times` |
+//! | `deleted_files` | file hash bytes (`&[u8]`) | Unix seconds (`i64`) | `PlainIndex::deleted_files` |
+//!
+//! The last two carry the last-write-wins ordering data for multi-device
+//! merge. Keeping them in redb means a restart cannot resurrect a file
+//! whose tombstone was never flushed, and a re-PUT after a DELETE can be
+//! ordered strictly after the tombstone it supersedes.
 //!
 //! Values are CBOR-encoded via `EncryptedSerializable::serialize_bytes()`
 //! / `deserialize_bytes()`. Keys use raw bytes (hash) or UTF-8 strings
@@ -55,6 +63,17 @@ const TAG_INDEX: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("tag_in
 /// reference a given chunk without scanning all FileRefs.
 const BLOCK_INDEX: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("block_index");
 
+/// file_hash -> last add/update time (Unix UTC seconds). Keys are raw
+/// multihash bytes. Maps onto `PlainIndex::file_times` and feeds the
+/// last-write-wins merge against [`DELETED_FILES`].
+const FILE_TIMES: TableDefinition<'_, &[u8], i64> = TableDefinition::new("file_times");
+
+/// file_hash -> delete time (Unix UTC seconds). Keys are raw multihash
+/// bytes. Maps onto `PlainIndex::deleted_files`: a tombstone must outlive
+/// a restart and a resync so a peer that still lists the file cannot
+/// reanimate it.
+const DELETED_FILES: TableDefinition<'_, &[u8], i64> = TableDefinition::new("deleted_files");
+
 /// redb database handle held by the serve daemon for the lifetime of
 /// the process.
 pub struct RedbStore {
@@ -83,7 +102,7 @@ pub struct DeleteStats {
 impl RedbStore {
     /// Open an existing redb database, or create one at the given path
     /// if it does not exist. The parent directory must already exist.
-    /// All four tables are created if they do not already exist.
+    /// All seven tables are created if they do not already exist.
     pub fn open(path: &Path) -> Result<Self, BluError> {
         let db = Database::create(path)?;
 
@@ -96,6 +115,8 @@ impl RedbStore {
             let _ = txn.open_table(BLOB_INDEX)?;
             let _ = txn.open_table(TAG_INDEX)?;
             let _ = txn.open_table(BLOCK_INDEX)?;
+            let _ = txn.open_table(FILE_TIMES)?;
+            let _ = txn.open_table(DELETED_FILES)?;
         }
         txn.commit()?;
 
@@ -104,11 +125,19 @@ impl RedbStore {
 
     /// Bulk-insert all entries from the deserialized indexes into
     /// redb. This is the "fresh machine" path: pull encrypted indexes
-    /// from backend, decrypt+deserialize, load into redb.
+    /// from backend, decrypt+deserialize, load into redb. It is also the
+    /// post-push path: after the merged indexes are published, redb is
+    /// rebuilt from them so remote additions show up immediately.
     ///
-    /// Populates all five tables: path_index, file_index, blob_index,
-    /// tag_index, and block_index. Any existing entries in redb are
-    /// replaced.
+    /// Populates all seven tables: path_index, file_index, blob_index,
+    /// tag_index, block_index, file_times, and deleted_files.
+    ///
+    /// Every table is cleared inside the same write transaction before
+    /// the fresh rows are inserted. Inserting over the top is not
+    /// enough: a row that exists only in redb (a deleted file, a dead
+    /// path, an orphan block or blob, a stale tag, a superseded
+    /// tombstone) would survive the resync as a phantom the
+    /// authoritative indexes no longer describe.
     pub fn populate_from_indexes(
         &self,
         plain: &PlainIndex,
@@ -119,6 +148,21 @@ impl RedbStore {
         {
             let mut path_table = txn.open_table(PATH_INDEX)?;
             let mut file_table = txn.open_table(FILE_INDEX)?;
+            let mut blob_table = txn.open_table(BLOB_INDEX)?;
+            let mut tag_table = txn.open_table(TAG_INDEX)?;
+            let mut block_table = txn.open_table(BLOCK_INDEX)?;
+            let mut file_times_table = txn.open_table(FILE_TIMES)?;
+            let mut deleted_table = txn.open_table(DELETED_FILES)?;
+
+            // Clear first, in the same transaction, so the replace is
+            // atomic with respect to readers and nothing stale survives.
+            path_table.retain(|_, _| false)?;
+            file_table.retain(|_, _| false)?;
+            blob_table.retain(|_, _| false)?;
+            tag_table.retain(|_, _| false)?;
+            block_table.retain(|_, _| false)?;
+            file_times_table.retain(|_, _| false)?;
+            deleted_table.retain(|_, _| false)?;
 
             for (file_hash, fileref) in plain.files_map_ref() {
                 let key = file_hash.to_bytes();
@@ -130,29 +174,28 @@ impl RedbStore {
                     path_table.insert(path_str.as_ref(), key.as_slice())?;
                 }
             }
-        }
-        {
-            let mut blob_table = txn.open_table(BLOB_INDEX)?;
             for (chunk_hash, location) in &blob.map {
                 let key = chunk_hash.to_bytes();
                 let value = serialize_cbor(location)?;
                 blob_table.insert(key.as_slice(), value.as_slice())?;
             }
-        }
-        {
-            let mut block_table = txn.open_table(BLOCK_INDEX)?;
             for (chunk_hash, blockref) in plain.blocks_map_ref() {
                 let key = chunk_hash.to_bytes();
                 let value = serialize_cbor(blockref)?;
                 block_table.insert(key.as_slice(), value.as_slice())?;
             }
-        }
-        {
-            let mut tag_table = txn.open_table(TAG_INDEX)?;
             for tag_name in tag.list_all_tags() {
                 let file_hashes: Vec<Hash> = tag.search(&tag_name).cloned().collect();
                 let value = serialize_tag_value(&file_hashes)?;
                 tag_table.insert(tag_name.as_str(), value.as_slice())?;
+            }
+            for (file_hash, ts) in &plain.file_times {
+                let key = file_hash.to_bytes();
+                file_times_table.insert(key.as_slice(), *ts)?;
+            }
+            for (file_hash, ts) in &plain.deleted_files {
+                let key = file_hash.to_bytes();
+                deleted_table.insert(key.as_slice(), *ts)?;
             }
         }
         txn.commit()?;
@@ -311,47 +354,6 @@ impl RedbStore {
         Ok(())
     }
 
-    /// Remove a file from both the file_index and path_index tables.
-    ///
-    /// Removes all path entries that map to the given file_hash, and
-    /// the file_hash entry itself. Does not touch block_index or
-    /// blob_index; the caller is responsible for the delete cascade.
-    pub fn delete_file(&self, file_hash: &Hash) -> Result<(), BluError> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut file_table = txn.open_table(FILE_INDEX)?;
-            let mut path_table = txn.open_table(PATH_INDEX)?;
-            let key = file_hash.to_bytes();
-
-            // Remove all path entries pointing to this file_hash.
-            // We need to scan for them since path_index maps path ->
-            // file_hash, and we don't have a reverse index.
-            // Collect paths to remove first to avoid holding a read
-            // iterator while mutating.
-            let paths_to_remove: Vec<String> = {
-                let paths_to_remove: Vec<String> = path_table
-                    .iter()?
-                    .filter_map(|item| {
-                        let (k, v) = item.ok()?;
-                        if v.value() == key.as_slice() {
-                            Some(k.value().to_string())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                paths_to_remove
-            };
-            for path in paths_to_remove {
-                path_table.remove(path.as_str())?;
-            }
-
-            file_table.remove(key.as_slice())?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
     /// Atomically write all index updates for one `PutObject` request
     /// under a single redb write transaction.
     ///
@@ -360,6 +362,13 @@ impl RedbStore {
     /// (dedup-skipped chunks are left untouched), and merges `file_hash
     /// -> position` entries into existing `BlockRef`s in `block_index`,
     /// creating new BlockRefs for chunks not yet present.
+    ///
+    /// It also records the write in `file_times` and clears any
+    /// `deleted_files` tombstone for this content hash, both in the same
+    /// transaction. The recorded time is pushed strictly past the
+    /// tombstone it supersedes: `PlainIndex::apply_deletion_lww` treats
+    /// `del_ts >= file_ts` as tombstone-wins, so a re-PUT in the same
+    /// second as the DELETE would otherwise be undone by the merge.
     ///
     /// The `new_blob_locations` slice contains only chunks that were
     /// freshly packed into a blob this request; chunks already in the
@@ -387,6 +396,8 @@ impl RedbStore {
             let mut path_table = txn.open_table(PATH_INDEX)?;
             let mut blob_table = txn.open_table(BLOB_INDEX)?;
             let mut block_table = txn.open_table(BLOCK_INDEX)?;
+            let mut file_times_table = txn.open_table(FILE_TIMES)?;
+            let mut deleted_table = txn.open_table(DELETED_FILES)?;
 
             let file_key = file_hash.to_bytes();
 
@@ -405,6 +416,27 @@ impl RedbStore {
             };
             file_table.insert(file_key.as_slice(), file_value.as_slice())?;
             path_table.insert(path, file_key.as_slice())?;
+
+            // Order this write after any tombstone it supersedes, and
+            // never move the recorded add time backwards.
+            let now = chrono::Utc::now().timestamp();
+            let prev_del: Option<i64> = deleted_table
+                .get(file_key.as_slice())?
+                .map(|guard| guard.value());
+            if prev_del.is_some() {
+                deleted_table.remove(file_key.as_slice())?;
+            }
+            let mut ts = match prev_del {
+                Some(del_ts) => now.max(del_ts.saturating_add(1)),
+                None => now,
+            };
+            let prev_ft: Option<i64> = file_times_table
+                .get(file_key.as_slice())?
+                .map(|guard| guard.value());
+            if let Some(prev_ts) = prev_ft {
+                ts = ts.max(prev_ts);
+            }
+            file_times_table.insert(file_key.as_slice(), ts)?;
 
             for (chunk_hash, location) in new_blob_locations {
                 let key = chunk_hash.to_bytes();
@@ -456,8 +488,10 @@ impl RedbStore {
     /// Only when `path` was the last entry in the FileRef's `paths`
     /// set does the full cascade run: the FileRef is deleted, each
     /// chunk's BlockRef is decremented (dropping chunks that become
-    /// unreferenced from blob_index and block_index), and the
-    /// file_hash is stripped from tag_index entries.
+    /// unreferenced from blob_index and block_index), the file_hash is
+    /// stripped from tag_index entries, and a `deleted_files` tombstone
+    /// replaces the `file_times` entry so the delete wins any later
+    /// merge against a peer that still lists the content.
     ///
     /// Dead blob detection: when a chunk is removed from blob_index,
     /// its blob path is recorded. After all chunk removals, the method
@@ -524,6 +558,8 @@ impl RedbStore {
             let mut blob_table = txn.open_table(BLOB_INDEX)?;
             let mut block_table = txn.open_table(BLOCK_INDEX)?;
             let mut tag_table = txn.open_table(TAG_INDEX)?;
+            let mut file_times_table = txn.open_table(FILE_TIMES)?;
+            let mut deleted_table = txn.open_table(DELETED_FILES)?;
 
             let file_key = file_hash.to_bytes();
 
@@ -564,6 +600,29 @@ impl RedbStore {
                             .map(|cm| cm.hash.clone())
                             .collect();
                         file_table.remove(file_key.as_slice())?;
+
+                        // Record the tombstone so the delete survives a
+                        // restart, a resync, and a merge against a peer
+                        // that still lists this content. The delete time
+                        // is clamped to at least the last recorded add
+                        // time so `del_ts >= file_ts` holds even when the
+                        // add and the delete land in the same second.
+                        let now = chrono::Utc::now().timestamp();
+                        let prev_ft: Option<i64> = file_times_table
+                            .get(file_key.as_slice())?
+                            .map(|guard| guard.value());
+                        file_times_table.remove(file_key.as_slice())?;
+                        let prev_del: Option<i64> = deleted_table
+                            .get(file_key.as_slice())?
+                            .map(|guard| guard.value());
+                        let mut del_ts = match prev_ft {
+                            Some(file_ts) => now.max(file_ts),
+                            None => now,
+                        };
+                        if let Some(prev) = prev_del {
+                            del_ts = del_ts.max(prev);
+                        }
+                        deleted_table.insert(file_key.as_slice(), del_ts)?;
 
                         let mut stats = DeleteStats::default();
 
@@ -775,10 +834,14 @@ impl RedbStore {
     /// Dump all redb tables back into in-memory index structs.
     ///
     /// This is the reverse of [`populate_from_indexes`]. It reads
-    /// every entry from all five tables and reconstructs
+    /// every entry from all seven tables and reconstructs
     /// `PlainIndex`, `BlobIndex`, and `TagIndex`. Used by the index
     /// flush strategy to serialize redb state to encrypted CBOR and
     /// push to the backend.
+    ///
+    /// The returned `PlainIndex` carries `file_times` and
+    /// `deleted_files` as well as `files` and `blocks`, so the published
+    /// index keeps its last-write-wins ordering data.
     ///
     /// The returned `PlainIndex` has `updated_at` set to the current
     /// time, and `created_at` copied from the existing index if
@@ -836,12 +899,35 @@ impl RedbStore {
             }
         }
 
+        // Dump file_times -> PlainIndex.file_times
+        let mut file_times: HashMap<Hash, i64> = HashMap::new();
+        {
+            let file_times_table = txn.open_table(FILE_TIMES)?;
+            for item in file_times_table.iter()? {
+                let (key_guard, value_guard) = item?;
+                file_times.insert(Hash::from(key_guard.value()), value_guard.value());
+            }
+        }
+
+        // Dump deleted_files -> PlainIndex.deleted_files
+        let mut deleted_files: HashMap<Hash, i64> = HashMap::new();
+        {
+            let deleted_table = txn.open_table(DELETED_FILES)?;
+            for item in deleted_table.iter()? {
+                let (key_guard, value_guard) = item?;
+                deleted_files.insert(Hash::from(key_guard.value()), value_guard.value());
+            }
+        }
+
         // Build PlainIndex starting from new_empty() (which sets
-        // version, created_at, updated_at), then overwrite files and
-        // blocks with the dumped data and refresh updated_at.
+        // version, created_at, updated_at), then overwrite files,
+        // blocks, and the LWW ordering maps with the dumped data and
+        // refresh updated_at.
         let mut plain = PlainIndex::new_empty();
         plain.files = files;
         plain.blocks = blocks;
+        plain.file_times = file_times;
+        plain.deleted_files = deleted_files;
         plain.updated_at = chrono::Utc::now().naive_utc().with_nanosecond(0).unwrap();
 
         Ok((plain, blob_index, tag_index))
@@ -1780,5 +1866,349 @@ mod test {
             )],
         );
         assert!(result.is_err());
+    }
+
+    /// Snapshot the `file_times` table. Tests assert on this directly
+    /// because the LWW ordering data has no public read path.
+    fn file_times_of(store: &RedbStore) -> HashMap<Hash, i64> {
+        let txn = store.db.begin_read().unwrap();
+        let table = txn.open_table(FILE_TIMES).unwrap();
+        let mut out = HashMap::new();
+        for item in table.iter().unwrap() {
+            let (key, value) = item.unwrap();
+            out.insert(Hash::from(key.value()), value.value());
+        }
+        out
+    }
+
+    /// Snapshot the `deleted_files` table.
+    fn deleted_files_of(store: &RedbStore) -> HashMap<Hash, i64> {
+        let txn = store.db.begin_read().unwrap();
+        let table = txn.open_table(DELETED_FILES).unwrap();
+        let mut out = HashMap::new();
+        for item in table.iter().unwrap() {
+            let (key, value) = item.unwrap();
+            out.insert(Hash::from(key.value()), value.value());
+        }
+        out
+    }
+
+    /// Build a one-file, one-chunk `(PlainIndex, BlobIndex)` pair whose
+    /// names are derived from `label` so successive populations in one
+    /// test never collide.
+    fn single_file_indexes(
+        label: &str,
+        path: &str,
+        tag: Option<&str>,
+        file_ts: Option<i64>,
+        tombstone: Option<i64>,
+    ) -> (PlainIndex, BlobIndex, TagIndex) {
+        let chunk_hash = Hash::from(format!("1e20{}", hex::encode(label)).as_str());
+        let file_hash = Hash::from(format!("1e21{}", hex::encode(label)).as_str());
+        let chunkmeta = ChunkMeta {
+            hash: chunk_hash.clone(),
+            size: 4096,
+        };
+        let fileref = FileRef {
+            chunkmetas: vec![chunkmeta],
+            paths: HashSet::from([PathBuf::from(path)]),
+        };
+
+        let mut blockref = BlockRef::new();
+        blockref.references.insert(
+            file_hash.clone(),
+            Position {
+                offset: 0,
+                size: 4096,
+            },
+        );
+
+        let mut plain = PlainIndex::new_empty();
+        plain.files.insert(file_hash.clone(), fileref);
+        plain.blocks.insert(chunk_hash.clone(), blockref);
+        if let Some(ts) = file_ts {
+            plain.file_times.insert(file_hash.clone(), ts);
+        }
+        if let Some(ts) = tombstone {
+            plain.deleted_files.insert(file_hash.clone(), ts);
+        }
+
+        let mut blob = BlobIndex::default();
+        blob.add_chunk_location(
+            &chunk_hash,
+            &BlobBlockLocation::new(
+                PathBuf::from(format!("d/{}", label)),
+                Position {
+                    offset: 0,
+                    size: 4096,
+                },
+            ),
+        );
+
+        let mut tag_index = TagIndex::new();
+        if let Some(tag_name) = tag {
+            tag_index.add_tag(&file_hash, tag_name);
+        }
+
+        (plain, blob, tag_index)
+    }
+
+    /// Re-populating from authoritative indexes must empty every table
+    /// first. A row that only redb still knew about (a file deleted on a
+    /// peer, then resynced) must not survive as a phantom.
+    #[test]
+    fn populate_from_indexes_clears_stale_rows_in_every_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(&tmp.path().join("stale.redb")).unwrap();
+
+        // First population: file A with a path, chunk, block, tag, add
+        // time, and tombstone.
+        let (plain_a, blob_a, tag_a) = single_file_indexes(
+            "aa",
+            "docs/readme.txt",
+            Some("important"),
+            Some(111),
+            Some(222),
+        );
+        store
+            .populate_from_indexes(&plain_a, &blob_a, &tag_a)
+            .unwrap();
+        assert_eq!(store.path_count().unwrap(), 1);
+        assert_eq!(store.file_count().unwrap(), 1);
+        assert_eq!(store.blob_count().unwrap(), 1);
+        assert_eq!(store.block_count().unwrap(), 1);
+        assert_eq!(store.tag_count().unwrap(), 1);
+        assert_eq!(file_times_of(&store).len(), 1);
+        assert_eq!(deleted_files_of(&store).len(), 1);
+
+        // Second population: only file B, nothing that overlaps A.
+        let (plain_b, blob_b, tag_b) = single_file_indexes("bb", "only.txt", None, None, None);
+        store
+            .populate_from_indexes(&plain_b, &blob_b, &tag_b)
+            .unwrap();
+
+        // Exactly the new rows survive, table by table.
+        assert_eq!(store.path_count().unwrap(), 1);
+        assert_eq!(store.file_count().unwrap(), 1);
+        assert_eq!(store.blob_count().unwrap(), 1);
+        assert_eq!(store.block_count().unwrap(), 1);
+        assert_eq!(store.tag_count().unwrap(), 0);
+        assert!(file_times_of(&store).is_empty());
+        assert!(deleted_files_of(&store).is_empty());
+
+        // Nothing from file A is reachable through any lookup.
+        let (old_plain, _, _) = single_file_indexes(
+            "aa",
+            "docs/readme.txt",
+            Some("important"),
+            Some(111),
+            Some(222),
+        );
+        let old_file_hash = old_plain.files.keys().next().cloned().unwrap();
+        let old_chunk_hash = old_plain.blocks.keys().next().cloned().unwrap();
+
+        assert!(store
+            .get_file_hash_by_path("docs/readme.txt")
+            .unwrap()
+            .is_none());
+        assert!(store.get_fileref(&old_file_hash).unwrap().is_none());
+        assert!(store.get_blockref(&old_chunk_hash).unwrap().is_none());
+        assert!(store.get_blob_location(&old_chunk_hash).unwrap().is_none());
+        assert!(store
+            .get_file_hashes_for_tag("important")
+            .unwrap()
+            .is_empty());
+
+        // The new rows are intact.
+        assert!(store.get_file_hash_by_path("only.txt").unwrap().is_some());
+        assert_eq_counts(&store, &plain_b, &blob_b);
+    }
+
+    /// Small helper: assert redb row counts match the populated indexes.
+    fn assert_eq_counts(store: &RedbStore, plain: &PlainIndex, blob: &BlobIndex) {
+        assert_eq!(store.file_count().unwrap() as usize, plain.files.len());
+        assert_eq!(store.block_count().unwrap() as usize, plain.blocks.len());
+        assert_eq!(store.blob_count().unwrap() as usize, blob.map.len());
+    }
+
+    /// `file_times` and `deleted_files` must survive a populate -> dump
+    /// round trip, so the last-write-wins data reaches the published
+    /// index.
+    #[test]
+    fn file_times_and_deleted_files_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(&tmp.path().join("lww_roundtrip.redb")).unwrap();
+
+        let live = Hash::from(HASH_FILE1);
+        let dead = Hash::from(HASH_A);
+
+        let mut plain = PlainIndex::new_empty();
+        plain.files.insert(
+            live.clone(),
+            FileRef {
+                chunkmetas: vec![ChunkMeta {
+                    hash: Hash::from(HASH_B),
+                    size: 4096,
+                }],
+                paths: HashSet::from([PathBuf::from("live.txt")]),
+            },
+        );
+        plain.file_times.insert(live.clone(), 1_700_000_001);
+        plain.deleted_files.insert(dead.clone(), 1_700_000_002);
+
+        store
+            .populate_from_indexes(&plain, &BlobIndex::default(), &TagIndex::new())
+            .unwrap();
+
+        assert_eq!(file_times_of(&store).get(&live), Some(&1_700_000_001));
+        assert_eq!(deleted_files_of(&store).get(&dead), Some(&1_700_000_002));
+
+        let (dumped, _, _) = store.dump_to_indexes().unwrap();
+        assert_eq!(dumped.files.len(), 1);
+        assert_eq!(dumped.file_times.get(&live), Some(&1_700_000_001));
+        assert_eq!(dumped.deleted_files.get(&dead), Some(&1_700_000_002));
+    }
+
+    /// A `PutObject` records an add time and drops any tombstone it
+    /// supersedes. The add time must come out strictly greater than the
+    /// old tombstone, because `apply_deletion_lww` lets a tombstone with
+    /// `del_ts >= file_ts` win and would otherwise undo the re-PUT.
+    #[test]
+    fn put_object_records_file_time_and_clears_tombstone_ahead_of_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(&tmp.path().join("lww_put.redb")).unwrap();
+
+        let file_hash = Hash::from(HASH_FILE1);
+        // Far-future tombstone: the clock alone cannot beat it, so a
+        // passing test proves the `del_ts + 1` step, not just `now`.
+        let tombstone_ts: i64 = 4_000_000_000;
+
+        let mut plain = PlainIndex::new_empty();
+        plain.deleted_files.insert(file_hash.clone(), tombstone_ts);
+        store
+            .populate_from_indexes(&plain, &BlobIndex::default(), &TagIndex::new())
+            .unwrap();
+        assert_eq!(
+            deleted_files_of(&store).get(&file_hash),
+            Some(&tombstone_ts)
+        );
+
+        let chunk_hash = Hash::from(HASH_A);
+        let fileref = FileRef {
+            chunkmetas: vec![ChunkMeta {
+                hash: chunk_hash.clone(),
+                size: 4096,
+            }],
+            paths: HashSet::from([PathBuf::from("docs/readme.txt")]),
+        };
+        let position = Position {
+            offset: 0,
+            size: 4096,
+        };
+        store
+            .put_object(
+                &file_hash,
+                &fileref,
+                "docs/readme.txt",
+                &[(
+                    chunk_hash.clone(),
+                    BlobBlockLocation::new(PathBuf::from("d/dd4/dd4ce/dd4ce38e"), position.clone()),
+                )],
+                &[(chunk_hash, file_hash.clone(), position)],
+            )
+            .unwrap();
+
+        let ts = file_times_of(&store)
+            .get(&file_hash)
+            .copied()
+            .expect("put_object must record a file time");
+        assert!(
+            ts > tombstone_ts,
+            "re-PUT add time {ts} must be strictly greater than tombstone {tombstone_ts}"
+        );
+        assert!(
+            deleted_files_of(&store).is_empty(),
+            "put_object must clear the tombstone it supersedes"
+        );
+        assert_eq!(
+            store.get_file_hash_by_path("docs/readme.txt").unwrap(),
+            Some(file_hash.clone())
+        );
+    }
+
+    /// Deleting the last path records a tombstone and drops the add
+    /// time. The tombstone must be at least the old add time so the
+    /// delete wins the merge even within the same second.
+    #[test]
+    fn delete_object_index_records_tombstone_and_clears_file_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(&tmp.path().join("lww_delete.redb")).unwrap();
+
+        let file_hash = Hash::from(HASH_FILE1);
+        let chunk_hash = Hash::from(HASH_A);
+        // Far-future add time: proves the tombstone is clamped up to it
+        // rather than just stamped with the wall clock.
+        let add_ts: i64 = 4_000_000_000;
+
+        let mut blockref = BlockRef::new();
+        blockref.references.insert(
+            file_hash.clone(),
+            Position {
+                offset: 0,
+                size: 4096,
+            },
+        );
+        let mut plain = PlainIndex::new_empty();
+        plain.files.insert(
+            file_hash.clone(),
+            FileRef {
+                chunkmetas: vec![ChunkMeta {
+                    hash: chunk_hash.clone(),
+                    size: 4096,
+                }],
+                paths: HashSet::from([PathBuf::from("docs/readme.txt")]),
+            },
+        );
+        plain.blocks.insert(chunk_hash.clone(), blockref);
+        plain.file_times.insert(file_hash.clone(), add_ts);
+
+        let mut blob = BlobIndex::default();
+        blob.add_chunk_location(
+            &chunk_hash,
+            &BlobBlockLocation::new(
+                PathBuf::from("d/dd4/dd4ce/dd4ce38e"),
+                Position {
+                    offset: 0,
+                    size: 4096,
+                },
+            ),
+        );
+
+        store
+            .populate_from_indexes(&plain, &blob, &TagIndex::new())
+            .unwrap();
+
+        let stats = store
+            .delete_object_index(&file_hash, "docs/readme.txt")
+            .unwrap();
+        assert_eq!(stats.blocks_removed, 1);
+
+        assert!(
+            !file_times_of(&store).contains_key(&file_hash),
+            "the add time must be replaced by the tombstone"
+        );
+        let del_ts = deleted_files_of(&store)
+            .get(&file_hash)
+            .copied()
+            .expect("delete must record a tombstone");
+        assert!(
+            del_ts >= add_ts,
+            "tombstone {del_ts} must be at least the add time {add_ts}"
+        );
+
+        // The dump carries the tombstone to the published index.
+        let (dumped, _, _) = store.dump_to_indexes().unwrap();
+        assert_eq!(dumped.deleted_files.get(&file_hash), Some(&del_ts));
+        assert!(dumped.files.is_empty());
     }
 }
