@@ -925,7 +925,6 @@ mod tests {
     use crate::catalog::BlobBlockLocation;
     use crate::cli::{init_vault, InitVaultParams};
     use crate::hash::Hash;
-    use crate::io::Position;
     use crate::keys::mnemonic;
     use age::Identity;
     use std::fs;
@@ -1016,9 +1015,14 @@ mod tests {
         let fake = Path::new("a/aaa/aaaaaaaa_missing_blob");
         let location = BlobBlockLocation::new(
             fake.to_path_buf(),
-            Position {
-                offset: 0,
-                size: 16,
+            &crate::blob::TocEntry {
+                chunk_hash: Hash::from(
+                    crate::hash::multihash(b"doctor-missing-blob-test").to_bytes(),
+                ),
+                payload_offset: 0,
+                stored_len: 16,
+                raw_len: 16,
+                codec: 0,
             },
         );
         let chunk = Hash::from(crate::hash::multihash(b"doctor-missing-blob-test").to_bytes());
@@ -1079,7 +1083,16 @@ mod tests {
             let data = format!("doctor-blob-{i}").into_bytes();
             let hash = Hash::from(crate::hash::multihash(&data).to_bytes());
             let path = backend.write_data(&hash, data).await.unwrap();
-            let location = BlobBlockLocation::new(path, Position { offset: 0, size: 4 });
+            let location = BlobBlockLocation::new(
+                path,
+                &crate::blob::TocEntry {
+                    chunk_hash: hash.clone(),
+                    payload_offset: 0,
+                    stored_len: 4,
+                    raw_len: 4,
+                    codec: 0,
+                },
+            );
             blob.add_chunk_location(&hash, &location);
         }
         blob

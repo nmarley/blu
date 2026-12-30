@@ -151,7 +151,7 @@ async fn shutdown_signal(
 /// and all S3 endpoints return 503. This gives process supervisors a
 /// real readiness signal instead of the port being closed until sync
 /// finishes.
-pub async fn serve(bind_addr: Option<String>, cache_blobs: Option<usize>) -> Result<(), BluError> {
+pub async fn serve(bind_addr: Option<String>, cache_bytes: Option<usize>) -> Result<(), BluError> {
     let addr_str = bind_addr.as_deref().unwrap_or(DEFAULT_BIND_ADDR);
     let addr: SocketAddr = addr_str
         .parse()
@@ -192,7 +192,7 @@ pub async fn serve(bind_addr: Option<String>, cache_blobs: Option<usize>) -> Res
     let sync_ready = ready.clone();
     tokio::spawn(async move {
         info!("syncing indexes from backend into local redb store");
-        match sync::sync_from_backend(cfg, keys, backend, cache_blobs).await {
+        match sync::sync_from_backend(cfg, keys, backend, cache_bytes).await {
             Ok((cfg, keys, backend, store, index_updated_at, blob_reader)) => {
                 let bucket_name = cfg
                     .basedir()
@@ -582,12 +582,40 @@ async fn drain_pending_deletes(
     Ok(())
 }
 
+/// Read one chunk through the windowed `serve` path.
+///
+/// Looks up the chunk's location and its blob's mirrored header in the
+/// catalog, then reads the aligned 512 KiB window that covers it. No byte-0
+/// probe is needed: the catalog already carries the geometry and the
+/// wrapped DEK.
+async fn read_chunk_for_serve(
+    redb: &RedbStore,
+    blob_reader: &EncBlobReader,
+    chunk_hash: &Hash,
+) -> Result<Vec<u8>, BluError> {
+    let location = redb
+        .get_blob_location(chunk_hash)?
+        .ok_or_else(|| BluError::BlockNotFound {
+            hash: chunk_hash.to_string(),
+        })?;
+    let blob_path = location.blob_path().clone();
+    let header = redb.get_blob_header(&blob_path)?.ok_or_else(|| {
+        BluError::DecryptionFailed(format!(
+            "blob {} has no catalog header; the catalog is incomplete",
+            blob_path.display()
+        ))
+    })?;
+    let entry = location.to_toc_entry(chunk_hash.clone());
+    blob_reader
+        .read_chunk_windowed(&blob_path, &header, &entry)
+        .await
+}
+
 /// Build a streaming response body for a full-file GET.
 ///
 /// This is the serve read path: path -> FileRef -> chunks ->
-/// BlobBlockLocation -> EncBlobReader::get_bytes. The `EncBlobReader`
-/// LRU cache makes sequential reads efficient (chunks from the same
-/// blob share a cache entry).
+/// `read_chunk_for_serve`. The `EncBlobReader` segment cache makes
+/// sequential reads efficient (chunks from the same blob share windows).
 ///
 /// A background task fetches chunk data one at a time from the storage
 /// backend and sends each through a bounded mpsc channel; the channel's
@@ -606,22 +634,7 @@ fn streaming_file_body(
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move {
         for chunkmeta in &fileref.chunkmetas {
-            let location = match redb.get_blob_location(&chunkmeta.hash) {
-                Ok(Some(loc)) => loc,
-                Ok(None) => {
-                    let _ = tx
-                        .send(Err(BluError::BlockNotFound {
-                            hash: chunkmeta.hash.to_string(),
-                        }))
-                        .await;
-                    return;
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-            };
-            match blob_reader.get_bytes(&location).await {
+            match read_chunk_for_serve(&redb, &blob_reader, &chunkmeta.hash).await {
                 Ok(chunk) => {
                     if tx.send(Ok(Bytes::from(chunk))).await.is_err() {
                         return;
@@ -673,22 +686,7 @@ fn streaming_range_body(
                 break;
             }
 
-            let location = match redb.get_blob_location(&chunkmeta.hash) {
-                Ok(Some(loc)) => loc,
-                Ok(None) => {
-                    let _ = tx
-                        .send(Err(BluError::BlockNotFound {
-                            hash: chunkmeta.hash.to_string(),
-                        }))
-                        .await;
-                    return;
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-            };
-            match blob_reader.get_bytes(&location).await {
+            match read_chunk_for_serve(&redb, &blob_reader, &chunkmeta.hash).await {
                 Ok(chunk) => {
                     let slice_start = start.saturating_sub(chunk_start) as usize;
                     let slice_end =
@@ -907,6 +905,28 @@ async fn get_object_handler(
                 .into_response();
         }
     };
+
+    // An empty object ignores Range: there is nothing to select and the
+    // response carries no bytes, so no blob is fetched either.
+    let range = if total == 0 { None } else { range };
+
+    // A zero-length selection has nothing to read. Answer it directly
+    // rather than handing an empty range to the read path, which would
+    // otherwise compute a `last_seg` below `first_seg`.
+    if range.as_ref().is_some_and(|r| r.end <= r.start) {
+        let mut response_headers = HeaderMap::new();
+        response_headers.insert(header::CONTENT_LENGTH, "0".parse().unwrap());
+        response_headers.insert(
+            header::LAST_MODIFIED,
+            http_date(s.index_updated_at).parse().unwrap(),
+        );
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            response_headers,
+            axum::body::Body::empty(),
+        )
+            .into_response();
+    }
 
     let paths = match preflight::unique_blob_paths_for_range(
         &s.redb,
@@ -1263,21 +1283,32 @@ async fn put_object_inner_from_file(
         new_blob_locations.push((chunk_hash.clone(), location.clone()));
     }
 
+    // BlockRef positions are the chunk's offset within the *file*, so the
+    // delete cascade and any future range logic agree with the FileRef's
+    // chunk order.
     let mut blockref_updates: Vec<(Hash, Hash, Position)> = Vec::with_capacity(chunkmetas.len());
+    let mut file_offset = 0usize;
     for cm in &chunkmetas {
-        let location = match req_blob_index.map.get(&cm.hash) {
-            Some(loc) => loc.clone(),
-            None => match state.redb.get_blob_location(&cm.hash)? {
-                Some(loc) => loc,
+        if !req_blob_index.map.contains_key(&cm.hash) {
+            match state.redb.get_blob_location(&cm.hash)? {
+                Some(_) => {}
                 None => {
                     return Err(BluError::Internal(format!(
                         "chunk {} has no blob location after put_object_inner_from_file",
                         cm.hash.dbg_short(12)
                     )));
                 }
+            }
+        }
+        blockref_updates.push((
+            cm.hash.clone(),
+            file_hash.clone(),
+            Position {
+                offset: file_offset,
+                size: cm.size,
             },
-        };
-        blockref_updates.push((cm.hash.clone(), file_hash.clone(), location.position));
+        ));
+        file_offset += cm.size;
     }
 
     state.redb.put_object(
@@ -1285,6 +1316,7 @@ async fn put_object_inner_from_file(
         &fileref,
         key,
         &new_blob_locations,
+        &req_blob_index.blob_headers,
         &blockref_updates,
     )?;
 
@@ -2740,8 +2772,8 @@ mod test {
         assert_eq!(body, &file_data[974..]);
     }
 
-    /// Deterministic low-compressibility bytes so the blob's compressed
-    /// stream spans several 512 KiB v3 segments.
+    /// Deterministic low-compressibility bytes, so a blob's chunk data spans
+    /// several 64 KiB payload segments.
     fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         let mut state = seed | 1;
@@ -2755,12 +2787,11 @@ mod test {
         out
     }
 
-    /// Stage 6g.4: End-to-end serve range read over a multi-segment v3
-    /// blob. Build a file from several incompressible chunks (one v3
-    /// blob, many segments), GET an early byte window, and assert the
-    /// bytes are correct AND the backend served strictly fewer bytes
-    /// than the whole blob. This proves the prefix-fetch win reaches
-    /// the HTTP layer, not just the reader.
+    /// End-to-end serve range read over a multi-segment v4 blob. Build a
+    /// file from several incompressible chunks (one blob, many segments),
+    /// GET an early byte window, and assert the bytes are correct AND the
+    /// backend served strictly fewer bytes than the whole blob. This proves
+    /// the windowed-fetch win reaches the HTTP layer, not just the reader.
     #[tokio::test]
     async fn get_early_range_fetches_prefix_not_whole_blob() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2774,7 +2805,7 @@ mod test {
             kek_version: 0,
         };
 
-        // Eight ~256 KiB incompressible chunks packed into one v3 blob.
+        // Eight ~256 KiB incompressible chunks packed into one v4 blob.
         let chunk_len = 256 * 1024;
         let chunks: Vec<Vec<u8>> = (0..8)
             .map(|i| pseudo_random_bytes(0x5eed_0000 ^ i as u64, chunk_len))
@@ -2794,7 +2825,7 @@ mod test {
         }
         blob_buf.finalize(&mut blob_idx).await.unwrap();
 
-        // Confirm a single multi-segment v3 blob was written.
+        // Confirm a single multi-segment v4 blob was written.
         assert_eq!(blob_idx.count_blob_files(), 1);
         let blob_path = blob_idx
             .map
@@ -3078,7 +3109,10 @@ mod test {
         let mut blockref = BlockRef::new();
         blockref.references.insert(
             file_hash.clone(),
-            blob_idx.map.get(&chunk_hash).unwrap().position.clone(),
+            Position {
+                offset: blob_idx.map.get(&chunk_hash).unwrap().payload_offset as usize,
+                size: blob_idx.map.get(&chunk_hash).unwrap().raw_len as usize,
+            },
         );
 
         let mut plain = PlainIndex::new_empty();
@@ -3155,7 +3189,10 @@ mod test {
             .get(&chunk_hash)
             .map(|loc| loc.blob_path().clone())
             .unwrap();
-        let position = blob_idx.map.get(&chunk_hash).unwrap().position.clone();
+        let position = Position {
+            offset: blob_idx.map.get(&chunk_hash).unwrap().payload_offset as usize,
+            size: blob_idx.map.get(&chunk_hash).unwrap().raw_len as usize,
+        };
 
         // Two distinct file hashes, both referencing the same chunk.
         let file_hash_1 = Hash::from(hash::multihash(b"file_hash_1").to_bytes());
@@ -4729,6 +4766,43 @@ mod test {
         assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "0");
     }
 
+    /// A `Range` request against a zero-byte object is answered as an
+    /// empty 200 without any backend fetch: an empty representation
+    /// ignores Range, so there is no range to satisfy.
+    #[tokio::test]
+    async fn get_object_range_on_empty_object_is_an_empty_200() {
+        let state = empty_state();
+        let app = test_router(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/testvault/empty-range.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/testvault/empty-range.bin")
+                    .header("Range", "bytes=-5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "0");
+        let body = body_bytes(response.into_body()).await;
+        assert!(body.is_empty(), "a zero-byte object has no bytes to serve");
+    }
+
     /// Stage 4: A PUT above the old 2 MB axum default body limit
     /// must succeed (200 OK + ETag) and round-trip via GET. This
     /// validates the `DefaultBodyLimit::disable()` layer and the
@@ -5168,7 +5242,13 @@ mod test {
             },
         );
         let mut blockref = BlockRef::new();
-        blockref.references.insert(file_hash, location.position);
+        blockref.references.insert(
+            file_hash,
+            Position {
+                offset: location.payload_offset as usize,
+                size: location.raw_len as usize,
+            },
+        );
         plain.blocks.insert(chunk_hash, blockref);
 
         cfg.write_plain_index(&plain, &keys).unwrap();

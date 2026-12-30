@@ -334,11 +334,6 @@ pub struct DefragBlobsArgs {
     /// Use a specific named backend instead of the default
     #[arg(long)]
     pub backend: Option<String>,
-
-    /// Rewrite all legacy v2 blobs into the v3 segmented format
-    /// instead of repacking partially-dead blobs
-    #[arg(long, default_value = "false")]
-    pub upgrade_format: bool,
 }
 
 #[allow(missing_docs)]
@@ -413,10 +408,12 @@ pub struct ServeArgs {
     #[arg(long)]
     pub bind: Option<String>,
 
-    /// Number of decrypted blobs to keep in the in-memory LRU cache
-    /// (default: 10, ~64 MiB per entry at default chunk/blob sizing).
+    /// Decrypted-segment cache budget in MiB (default: 64, capped at 256).
+    ///
+    /// The cache holds decrypted 64 KiB blob segments, so the budget is
+    /// what bounds the daemon's read-path memory rather than a blob count.
     #[arg(long)]
-    pub cache_blobs: Option<usize>,
+    pub cache_mib: Option<usize>,
 }
 
 /// Type of status check to run. Deep means hash every file, shallow will use

@@ -1,543 +1,458 @@
-//! Prefix reader for encrypted blobs: decodes only the segments a chunk
-//! needs and caches the decoded prefix for later chunks of the same blob.
+//! Encrypted blob reader: O(1) chunk reads, 512 KiB `serve` windows, a
+//! byte-bounded decrypted-segment cache, and bare-bucket tail recovery.
+//!
+//! Every read path keys off blob geometry and a [`TocEntry`] supplied as
+//! values, never off the catalog: that seam is what lets `serve`, the CLI,
+//! and a catalog-free bare-bucket recovery share one reader.
+//!
+//! No lock is ever held across an await point. The segment cache is a
+//! `std::sync::Mutex` that is locked only to look up or insert one
+//! segment, then released; every backend call happens outside it.
 
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use lru::LruCache;
-use tokio::sync::RwLock;
 
-use crate::blob::format;
-use crate::catalog::BlobBlockLocation;
-use crate::compression::{decompress, IncrementalGzDecoder};
-use crate::dek_provider::{
-    decrypt_envelope, decrypt_v3_segments_into, last_segment_for, DekProvider,
+use crate::blob::format::{
+    self, BlobHeader, BlobToc, TocEntry, MAX_WRAPPED_DEK_BYTES, ON_DISK_SEGMENT_SIZE, SEGMENT_SIZE,
+    SEGMENT_SIZE_USIZE, TOC_FOOTER_SIZE,
 };
+use crate::dek_provider::DekProvider;
 use crate::error::BluError;
 use crate::hash::Hash;
+use crate::keys::dek::Dek;
 use crate::storage::{self, BackendKind};
 
-/// Default v3 segment size in bytes (512 KiB). Each encrypted segment
-/// is exactly this many plaintext bytes plus a 16-byte tag on disk.
-/// Stored per-blob in the v3 header, so it is tunable without a format
-/// bump.
-pub const DEFAULT_SEGMENT_SIZE: usize = 524_288;
+/// Default decrypted-segment cache budget (64 MiB).
+pub const SEGMENT_CACHE_BYTES: usize = 67_108_864;
 
-/// Number of leading bytes to fetch when probing a blob's format
-/// version and (for v3) parsing its header before a prefix range read.
-/// A v3 header is `20 + wrapped_dek_len` bytes; the wrapped DEK is an
-/// age-wrapped 32-byte key (well under 512 bytes), so this comfortably
-/// covers any real header while staying negligible against a segment.
-const V3_HEADER_PROBE_BYTES: u64 = 512;
+/// Hard cap on the decrypted-segment cache (256 MiB), well under the
+/// daemon's 512 MiB RSS budget once batch buffers and request state are
+/// counted.
+pub const MAX_SEGMENT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
-/// Hard cap on a v3 header read from a blob.
-///
-/// The length field that drives a header extension is not authenticated,
-/// so a corrupt or hostile value must never translate into an unbounded
-/// fetch. A real header is `28 + wrapped_dek_len` bytes, where the
-/// wrapped DEK is a 32-byte key wrapped by age (well under a kilobyte).
-const MAX_V3_HEADER_BYTES: usize = 64 * 1024;
+/// Segments per aligned `serve` read window: eight 64 KiB segments, 512 KiB.
+pub const SERVE_WINDOW_SEGMENTS: u32 = 8;
 
-/// The number of decrypted blobs to keep in the LRU cache. With 512 KiB
-/// chunks and 128 chunks per blob, each cached entry is ~64 MiB decompressed,
-/// so 10 entries caps memory at ~640 MiB worst case.
-pub(crate) const BLOB_CACHE_CAPACITY: usize = 10;
+/// Leading bytes probed when recovering a bare-bucket header.
+const HEADER_PROBE_BYTES: u64 = 4_096;
 
-/// Decoded state for one blob, shared by every reader of that blob.
-#[derive(Default)]
-enum BlobCacheEntry {
-    /// Nothing has been decoded yet.
-    #[default]
-    Empty,
-    /// A v3 blob decoded through segment `next_segment - 1` and no
-    /// further; `decoder` holds the decompressed prefix decoded so far.
-    V3Prefix(Box<V3PrefixState>),
-    /// The whole blob, decrypted and decompressed.
-    Complete(Vec<u8>),
+/// Cache key: blob content hash plus segment index.
+type SegmentKey = (Hash, u32);
+
+/// The segment span a ToC entry occupies, as inclusive `(first, last)`.
+pub fn segment_span_for_entry(entry: &TocEntry) -> Result<(u32, u32), BluError> {
+    if entry.stored_len == 0 {
+        return Err(BluError::DecryptionFailed(
+            "chunk has a zero-length stored payload".into(),
+        ));
+    }
+    let first = entry.payload_offset / SEGMENT_SIZE;
+    let last_byte = entry.payload_offset as u64 + entry.stored_len as u64 - 1;
+    let last = (last_byte / SEGMENT_SIZE as u64) as u32;
+    Ok((first, last))
 }
 
-/// Incremental read position inside a v3 blob.
+/// Reads encrypted v4 blobs from storage and caches decrypted segments.
 ///
-/// The plaintext DEK is deliberately not kept here: it is unwrapped for
-/// the duration of one segment range and zeroized when that call
-/// returns.
-struct V3PrefixState {
-    /// Parsed v3 header of the blob.
-    header: format::V3Header,
-    /// Byte offset where segment 0 begins.
-    payload_offset: usize,
-    /// Index of the next segment to fetch and decrypt.
-    next_segment: u32,
-    /// Decompressed bytes decoded so far. Segments are pushed into it as
-    /// they arrive, so no earlier segment is ever decrypted or
-    /// decompressed again.
-    decoder: IncrementalGzDecoder,
-}
-
-/// EncBlobReader reads encrypted blobs from storage, decrypts and
-/// decompresses them, and caches the decoded result.
-///
-/// The reader is shared across concurrent handlers (e.g., multiple
-/// `blu serve` streaming requests). Two lock levels keep that safe:
-///
-/// - `cache` is a `std::sync::Mutex` over the LRU map, locked only to
-///   look up or insert the entry for one blob and always released
-///   before any `.await` or before taking an entry's own lock.
-/// - Each entry has its own `tokio::sync::RwLock`, held for as long as
-///   it takes to serve or advance that blob. Nothing that holds an
-///   entry lock ever locks `cache`.
-///
-/// Concurrent readers of the same blob therefore dedupe onto one
-/// decode: the first one advances the entry under the write lock and
-/// the rest find its work already done.
+/// The cache is byte-bounded: its entry capacity is the configured byte
+/// budget divided by [`SEGMENT_SIZE`], and each entry is exactly one
+/// decrypted segment. It is shared by concurrent handlers.
 pub struct EncBlobReader {
-    /// Map from blob hash to its shared decode state.
-    cache: std::sync::Mutex<LruCache<Hash, Arc<RwLock<BlobCacheEntry>>>>,
+    /// Decrypted segments, keyed by blob hash and segment index.
+    segment_cache: Mutex<LruCache<SegmentKey, Arc<[u8]>>>,
     keys: DekProvider,
     backend: BackendKind,
 }
 
 impl EncBlobReader {
-    /// Create a new EncBlobReader with the default cache capacity.
+    /// Create a reader with the default cache budget.
     pub fn new(keys: DekProvider, backend: BackendKind) -> Self {
-        Self::with_capacity(keys, backend, BLOB_CACHE_CAPACITY)
+        Self::with_cache_bytes(keys, backend, SEGMENT_CACHE_BYTES)
     }
 
-    /// Create a new EncBlobReader with a custom cache capacity (number
-    /// of blobs to keep in the LRU cache).
-    pub fn with_capacity(keys: DekProvider, backend: BackendKind, capacity: usize) -> Self {
-        let cap = NonZeroUsize::new(capacity.max(1)).expect("max(1) guarantees nonzero");
+    /// Create a reader with an explicit segment cache budget in bytes.
+    ///
+    /// The budget is clamped to `[SEGMENT_SIZE, MAX_SEGMENT_CACHE_BYTES]`
+    /// and converted to a segment count, so the cache can never hold more
+    /// than the configured number of 64 KiB segments.
+    pub fn with_cache_bytes(keys: DekProvider, backend: BackendKind, cache_bytes: usize) -> Self {
+        let budget = cache_bytes.clamp(SEGMENT_SIZE_USIZE, MAX_SEGMENT_CACHE_BYTES);
+        let segments = (budget / SEGMENT_SIZE_USIZE).max(1);
+        let capacity = NonZeroUsize::new(segments).expect("max(1) guarantees nonzero");
         Self {
-            cache: std::sync::Mutex::new(LruCache::new(cap)),
+            segment_cache: Mutex::new(LruCache::new(capacity)),
             keys,
             backend,
         }
     }
 
-    /// Get the bytes for the chunk at the specified position within its
-    /// blob.
-    ///
-    /// The returned `Vec<u8>` is owned, so no lock is ever held across an
-    /// await point after the slice is copied out or returned to the
-    /// caller.
-    ///
-    /// v3 blobs are read as a growing prefix: a chunk only needs the
-    /// segments covering its compressed bytes, and segments already
-    /// decoded are never fetched or decrypted again. v2 blobs are read
-    /// whole.
-    pub async fn get_bytes(&self, location_ref: &BlobBlockLocation) -> Result<Vec<u8>, BluError> {
-        let hash = storage::hash_from_path(location_ref.blob_path())?;
-        let pos = &location_ref.position;
-        let chunk_end = pos.offset.checked_add(pos.size).ok_or_else(|| {
-            BluError::DecryptionFailed(format!(
-                "chunk position overflows: offset {} plus size {} for {}",
-                pos.offset,
-                pos.size,
-                location_ref.blob_path().display()
-            ))
-        })?;
-
-        // Fetch (or create) the entry for this blob. The map mutex is
-        // held only here and dropped before any await.
-        let entry = {
-            let mut cache = self.cache.lock().expect("blob cache mutex poisoned");
-            match cache.get(&hash) {
-                Some(entry) => entry.clone(),
-                None => {
-                    let fresh = Arc::new(RwLock::new(BlobCacheEntry::Empty));
-                    cache.put(hash, fresh.clone());
-                    fresh
-                }
-            }
-        };
-
-        // Fast path: this chunk is already decoded.
-        {
-            let guard = entry.read().await;
-            if let Some(chunk) = decoded_chunk(&guard, pos.offset, chunk_end, location_ref)? {
-                trace!("Blob cache hit: {}", location_ref.blob_path().display());
-                return Ok(chunk);
-            }
-        }
-
-        // Slow path: advance the entry under its write lock. Re-checking
-        // coverage under that lock is what dedupes concurrent readers of
-        // the same blob.
-        let mut guard = entry.write().await;
-        if let Some(chunk) = decoded_chunk(&guard, pos.offset, chunk_end, location_ref)? {
-            return Ok(chunk);
-        }
-        self.advance(&mut guard, location_ref, pos.offset, chunk_end)
-            .await
+    /// Number of decrypted segments currently cached (diagnostics).
+    #[cfg(test)]
+    fn cache_len(&self) -> usize {
+        self.segment_cache
+            .lock()
+            .expect("segment cache mutex poisoned")
+            .len()
     }
 
-    /// Advance `entry` until it covers the chunk `[offset, end)` and
-    /// return that chunk.
+    /// Read one chunk with the minimum possible fetch.
     ///
-    /// The cached state is taken out of the entry first, so a failure
-    /// part-way through never leaves a half-advanced decoder behind:
-    /// the entry is either restored at its new position or left empty.
-    async fn advance(
+    /// Fetches exactly `[byte_start, byte_end)` for the segments covering
+    /// the entry: no prefix scan and no whole-blob GET. Used by `restore`
+    /// and by any caller that walks chunks in its own order.
+    pub async fn read_chunk_exact(
         &self,
-        entry: &mut BlobCacheEntry,
-        location_ref: &BlobBlockLocation,
-        offset: usize,
-        end: usize,
+        blob_path: &Path,
+        header: &BlobHeader,
+        entry: &TocEntry,
     ) -> Result<Vec<u8>, BluError> {
-        match std::mem::take(entry) {
-            BlobCacheEntry::Complete(data) => {
-                // Full blob data that does not cover the chunk means the
-                // index and the blob disagree. Keep the decoded data.
-                let chunk = slice_chunk(&data, offset, end, location_ref);
-                *entry = BlobCacheEntry::Complete(data);
-                chunk
-            }
-            BlobCacheEntry::V3Prefix(state) => {
-                self.extend_v3_prefix(entry, *state, location_ref, offset, end)
-                    .await
-            }
-            BlobCacheEntry::Empty => self.load_initial(entry, location_ref, offset, end).await,
-        }
-    }
-
-    /// Decode a blob this reader has not seen before.
-    ///
-    /// The leading probe doubles as the first chunk of the read prefix,
-    /// so a small blob costs exactly one backend fetch.
-    async fn load_initial(
-        &self,
-        entry: &mut BlobCacheEntry,
-        location_ref: &BlobBlockLocation,
-        offset: usize,
-        end: usize,
-    ) -> Result<Vec<u8>, BluError> {
-        debug!(
-            "Reading blob file from backend: {}",
-            location_ref.blob_path().display()
-        );
-
-        let mut probe = self
-            .backend
-            .read_range(location_ref.blob_path(), 0, V3_HEADER_PROBE_BYTES)
-            .await?;
-
-        if format::peek_version(&probe) == Some(format::FORMAT_VERSION_V3) {
-            return self
-                .load_v3_initial(entry, location_ref, offset, end, &mut probe)
-                .await;
-        }
-
-        // v2 whole-blob box: no segmentation to exploit.
-        let raw = self.backend.read_data(location_ref.blob_path()).await?;
-        let decrypted = decrypt_envelope(&raw, &self.keys)?;
-        let decompressed = decompress(&decrypted)?;
-        let chunk = slice_chunk(&decompressed, offset, end, location_ref)?;
-        *entry = BlobCacheEntry::Complete(decompressed);
-        Ok(chunk)
-    }
-
-    /// First read of a v3 blob: parse the header, then fetch and decode
-    /// only the segments covering this chunk.
-    async fn load_v3_initial(
-        &self,
-        entry: &mut BlobCacheEntry,
-        location_ref: &BlobBlockLocation,
-        offset: usize,
-        end: usize,
-        probe: &mut Vec<u8>,
-    ) -> Result<Vec<u8>, BluError> {
-        let (header, payload_offset) = self.read_v3_header(probe, location_ref.blob_path()).await?;
-        let compressed_end = v3_compressed_end(location_ref)?;
-        let up_to_seg = segment_for_chunk(&header, compressed_end)?;
-        let prefix_end = prefix_end_offset(&header, payload_offset, up_to_seg)?;
-        let prefix_len = usize::try_from(prefix_end - payload_offset as u64).map_err(|_| {
-            BluError::DecryptionFailed(format!(
-                "v3 segment prefix for {} is too large to address",
-                location_ref.blob_path().display()
-            ))
-        })?;
-
-        // The probe already holds the head of the prefix. Reuse it and
-        // read only the bytes past it, so no byte of the blob is fetched
-        // twice.
-        let segment_bytes = match payload_offset
-            .checked_add(prefix_len)
-            .and_then(|stop| probe.get(payload_offset..stop))
-        {
-            Some(prefix) => prefix.to_vec(),
-            None => {
-                let mut buf = probe[payload_offset..].to_vec();
-                let tail = self
-                    .backend
-                    .read_range(location_ref.blob_path(), probe.len() as u64, prefix_end)
-                    .await?;
-                buf.extend_from_slice(&tail);
-                buf
-            }
-        };
-
-        let mut decoder = IncrementalGzDecoder::new();
-        decrypt_v3_segments_into(&header, 0, up_to_seg, &segment_bytes, &self.keys, |plain| {
-            decoder.push(plain).map_err(gzip_error)
-        })?;
-
-        if up_to_seg == header.segment_count - 1 {
-            // Last segment: the whole compressed stream is present, so
-            // the gzip trailer can be verified.
-            let decompressed = decoder.finish().map_err(gzip_error)?;
-            let chunk = slice_chunk(&decompressed, offset, end, location_ref);
-            *entry = BlobCacheEntry::Complete(decompressed);
-            return chunk;
-        }
-
-        let chunk = slice_chunk(decoder.decompressed(), offset, end, location_ref);
-        *entry = BlobCacheEntry::V3Prefix(Box::new(V3PrefixState {
-            header,
-            payload_offset,
-            next_segment: up_to_seg + 1,
-            decoder,
-        }));
-        chunk
-    }
-
-    /// Parse the v3 header out of the probe window, fetching the rest of
-    /// the header when it is larger than the probe.
-    async fn read_v3_header(
-        &self,
-        probe: &mut Vec<u8>,
-        path: &std::path::Path,
-    ) -> Result<(format::V3Header, usize), BluError> {
-        if let Some(len_field) = probe.get(8..12) {
-            let wrapped_dek_len =
-                u32::from_le_bytes([len_field[0], len_field[1], len_field[2], len_field[3]])
-                    as usize;
-            // 4 magic + 2 version + 2 kek_version + 4 length + DEK +
-            // 16 bytes of v3 tail (segment_size, segment_count,
-            // plaintext_len).
-            let full_header_len = 12usize
-                .checked_add(wrapped_dek_len)
-                .and_then(|n| n.checked_add(16))
-                .ok_or_else(|| {
-                    BluError::DecryptionFailed(format!(
-                        "v3 header length overflows for {}",
-                        path.display()
-                    ))
-                })?;
-            if full_header_len > MAX_V3_HEADER_BYTES {
-                return Err(BluError::DecryptionFailed(format!(
-                    "v3 header length {} exceeds the {} byte limit for {}",
-                    full_header_len,
-                    MAX_V3_HEADER_BYTES,
-                    path.display()
-                )));
-            }
-            if full_header_len > probe.len() {
-                let tail = self
-                    .backend
-                    .read_range(path, probe.len() as u64, full_header_len as u64)
-                    .await?;
-                probe.extend_from_slice(&tail);
-            }
-        }
-        format::read_header(probe)
-    }
-
-    /// Extend a cached v3 prefix with the segments this chunk needs, then
-    /// return the chunk.
-    ///
-    /// Only the segments after `next_segment` are fetched, so a deeper
-    /// read pays for new segments alone. A failure that happens before
-    /// any segment is decrypted (a bad index offset, overflow, an
-    /// unavailable blob) keeps the already-decoded prefix cached:
-    /// nothing about it was invalidated.
-    async fn extend_v3_prefix(
-        &self,
-        entry: &mut BlobCacheEntry,
-        mut state: V3PrefixState,
-        location_ref: &BlobBlockLocation,
-        offset: usize,
-        end: usize,
-    ) -> Result<Vec<u8>, BluError> {
-        let (header, up_to_seg, segment_bytes) = match self
-            .prepare_v3_extension(&state, location_ref, offset)
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(e) => {
-                *entry = BlobCacheEntry::V3Prefix(Box::new(state));
-                return Err(e);
-            }
-        };
-
-        if let Err(e) = decrypt_v3_segments_into(
-            &header,
-            state.next_segment,
-            up_to_seg,
-            &segment_bytes,
-            &self.keys,
-            |plain| state.decoder.push(plain).map_err(gzip_error),
-        ) {
-            // The decoder may have consumed part of the range, so drop it
-            // rather than caching a half-advanced prefix.
-            *entry = BlobCacheEntry::Empty;
-            return Err(e);
-        }
-        state.next_segment = up_to_seg + 1;
-
-        if state.next_segment == header.segment_count {
-            // Last segment reached: verify the gzip trailer and keep the
-            // whole decompressed blob.
-            let decompressed = match state.decoder.finish() {
-                Ok(decompressed) => decompressed,
-                Err(e) => {
-                    // An unverifiable stream must not stay decoded.
-                    *entry = BlobCacheEntry::Empty;
-                    return Err(gzip_error(e));
-                }
-            };
-            let chunk = slice_chunk(&decompressed, offset, end, location_ref);
-            *entry = BlobCacheEntry::Complete(decompressed);
-            return chunk;
-        }
-
-        let chunk = slice_chunk(state.decoder.decompressed(), offset, end, location_ref);
-        *entry = BlobCacheEntry::V3Prefix(Box::new(state));
-        chunk
-    }
-
-    /// Resolve the segment range a chunk needs and fetch only the
-    /// segments past the cached prefix, without touching decoded state.
-    ///
-    /// Returns the blob header, the last segment index the chunk needs,
-    /// and the on-disk bytes of `state.next_segment..=up_to_seg`.
-    async fn prepare_v3_extension(
-        &self,
-        state: &V3PrefixState,
-        location_ref: &BlobBlockLocation,
-        offset: usize,
-    ) -> Result<(format::V3Header, u32, Vec<u8>), BluError> {
-        let compressed_end = v3_compressed_end(location_ref)?;
-        let up_to_seg = segment_for_chunk(&state.header, compressed_end)?;
-        if up_to_seg < state.next_segment {
-            // Everything this chunk's compressed bytes can reach has
-            // already been decoded, so its bytes are not there: the
-            // cached prefix and the index disagree.
+        format::validate_toc_entry(entry, header.payload_size())?;
+        let (first, last) = segment_span_for_entry(entry)?;
+        if last >= header.segment_count {
             return Err(BluError::DecryptionFailed(format!(
-                "cached v3 prefix for {} stops before chunk at offset {}",
-                location_ref.blob_path().display(),
-                offset
+                "chunk needs segment {} but the blob has {} segments",
+                last, header.segment_count
+            )));
+        }
+        let plaintext = self.fetch_segments(blob_path, header, first, last).await?;
+        let stored = slice_stored(entry, &plaintext, first)?;
+        format::decode_chunk_payload(entry, stored)
+    }
+
+    /// Read one chunk through aligned 512 KiB windows and the segment cache.
+    ///
+    /// Misses are fetched as eight-segment aligned windows, with
+    /// contiguous missed windows coalesced into one range GET. Decrypted
+    /// segments land in the byte-bounded LRU, so a nearby chunk costs no
+    /// backend read at all. This is the interactive `serve` read path.
+    pub async fn read_chunk_windowed(
+        &self,
+        blob_path: &Path,
+        header: &BlobHeader,
+        entry: &TocEntry,
+    ) -> Result<Vec<u8>, BluError> {
+        format::validate_toc_entry(entry, header.payload_size())?;
+        let (first, last) = segment_span_for_entry(entry)?;
+        if last >= header.segment_count {
+            return Err(BluError::DecryptionFailed(format!(
+                "chunk needs segment {} but the blob has {} segments",
+                last, header.segment_count
+            )));
+        }
+        let blob_hash = storage::hash_from_path(blob_path)?;
+
+        // One locked snapshot decides both what is already resolved and what
+        // must be fetched. Those slots are never re-queried afterwards, so a
+        // concurrent handler evicting an entry can never turn an already
+        // resolved segment back into a miss. The mutex is released here,
+        // before any await.
+        let (mut resolved, missing) = {
+            let mut segment_cache = self
+                .segment_cache
+                .lock()
+                .expect("segment cache mutex poisoned");
+            let mut resolved: Vec<Option<Arc<[u8]>>> =
+                Vec::with_capacity((last - first + 1) as usize);
+            for index in first..=last {
+                resolved.push(segment_cache.get(&(blob_hash.clone(), index)).cloned());
+            }
+
+            let mut missing: Vec<(u32, u32)> = Vec::new();
+            let mut window_start = (first / SERVE_WINDOW_SEGMENTS) * SERVE_WINDOW_SEGMENTS;
+            while window_start <= last {
+                let window_end = (window_start + SERVE_WINDOW_SEGMENTS).min(header.segment_count);
+                // Only the part of the window the chunk actually needs can
+                // decide whether the window must be fetched.
+                let need_start = window_start.max(first);
+                let need_end = (window_end - 1).min(last);
+                let any_missing = (need_start..=need_end)
+                    .any(|index| resolved[(index - first) as usize].is_none());
+                if any_missing {
+                    match missing.last_mut() {
+                        Some(previous) if previous.1 == window_start => previous.1 = window_end,
+                        _ => missing.push((window_start, window_end)),
+                    }
+                }
+                window_start = window_end;
+            }
+            (resolved, missing)
+        };
+
+        // Fill the missing slots from the freshly fetched windows, and insert
+        // the same segments into the LRU under a brief lock after the await.
+        // Correctness only ever depends on the snapshot taken above.
+        for (start, end) in missing {
+            let plaintext = self
+                .fetch_segments(blob_path, header, start, end - 1)
+                .await?;
+            for index in start..end {
+                let offset = (index - start) as usize * SEGMENT_SIZE_USIZE;
+                let segment: Arc<[u8]> = plaintext[offset..offset + SEGMENT_SIZE_USIZE]
+                    .to_vec()
+                    .into();
+                if index >= first && index <= last {
+                    resolved[(index - first) as usize] = Some(segment.clone());
+                }
+                self.cache_put((blob_hash.clone(), index), segment);
+            }
+        }
+
+        let mut plaintext = Vec::with_capacity((last - first + 1) as usize * SEGMENT_SIZE_USIZE);
+        for (offset, segment) in resolved.into_iter().enumerate() {
+            let segment = segment.ok_or_else(|| {
+                BluError::Internal(format!(
+                    "segment {} was neither cached nor fetched",
+                    first + offset as u32
+                ))
+            })?;
+            plaintext.extend_from_slice(&segment);
+        }
+        let stored = slice_stored(entry, &plaintext, first)?;
+        format::decode_chunk_payload(entry, stored)
+    }
+
+    /// Recover a blob's header and full ToC from the object alone.
+    ///
+    /// Implements the bare-bucket tail recovery sequence: probe the header,
+    /// fetch the final segment, read and bound-check the footer, fetch the
+    /// preceding segments only when the ToC does not fit the final
+    /// segment, then validate ToC invariants 1 through 11. No catalog is
+    /// consulted and no padding is read.
+    pub async fn recover_header_and_toc(
+        &self,
+        blob_path: &Path,
+    ) -> Result<(BlobHeader, BlobToc), BluError> {
+        let (header, _) = self.probe_header(blob_path).await?;
+        let payload_len = header.payload_size();
+        let last_index = header.segment_count - 1;
+
+        let last_plain = self
+            .fetch_segments(blob_path, &header, last_index, last_index)
+            .await?;
+        let toc_len = format::parse_toc_footer(
+            &last_plain[SEGMENT_SIZE_USIZE - TOC_FOOTER_SIZE..],
+            payload_len,
+        )?;
+
+        let tail_plain = if toc_len + TOC_FOOTER_SIZE <= SEGMENT_SIZE_USIZE {
+            last_plain
+        } else {
+            let spanning = (toc_len + TOC_FOOTER_SIZE).div_ceil(SEGMENT_SIZE_USIZE);
+            let preceding = (spanning - 1) as u32;
+            let first = last_index.checked_sub(preceding).ok_or_else(|| {
+                BluError::DecryptionFailed(format!(
+                    "blob ToC of {} bytes cannot fit {} segments",
+                    toc_len, header.segment_count
+                ))
+            })?;
+            let mut plaintext = self
+                .fetch_segments(blob_path, &header, first, last_index - 1)
+                .await?;
+            plaintext.extend_from_slice(&last_plain);
+            plaintext
+        };
+
+        let tail_len = tail_plain.len();
+        let footer_start = tail_len - TOC_FOOTER_SIZE;
+        let toc_start = footer_start - toc_len;
+        let toc = format::decode_toc(&tail_plain[toc_start..footer_start])?;
+        format::validate_toc(&toc, payload_len, toc_len)?;
+        Ok((header, toc))
+    }
+
+    /// Fetch, decrypt, and fully verify one blob, padding included.
+    ///
+    /// Runs every ToC invariant plus the zero-padding check, so this is the
+    /// call for `blu doctor --full` and integrity scans. A single-chunk read
+    /// deliberately does not use it.
+    pub async fn read_and_verify_full_blob(
+        &self,
+        blob_path: &Path,
+    ) -> Result<(BlobHeader, BlobToc, Vec<u8>), BluError> {
+        let raw = self.backend.read_data(blob_path).await?;
+        let (header, header_len) = format::read_header(&raw)?;
+        if raw.len() != header.total_size() {
+            return Err(BluError::DecryptionFailed(format!(
+                "blob {} is {} bytes but its geometry says {}",
+                blob_path.display(),
+                raw.len(),
+                header.total_size()
             )));
         }
 
-        let header = state.header.clone();
-        let on_disk_segment = header.on_disk_segment_size() as u64;
-        let fetch_start = (state.next_segment as u64)
-            .checked_mul(on_disk_segment)
-            .and_then(|n| n.checked_add(state.payload_offset as u64))
-            .ok_or_else(|| {
-                BluError::DecryptionFailed(format!(
-                    "v3 segment offset overflows for {}",
-                    location_ref.blob_path().display()
-                ))
-            })?;
-        let prefix_end = prefix_end_offset(&header, state.payload_offset, up_to_seg)?;
+        let dek = self
+            .keys
+            .unwrap_dek(&header.wrapped_dek, header.kek_version)?;
+        let aad = header.segment_aad();
+        let mut payload = Vec::with_capacity(header.payload_size());
+        for index in 0..header.segment_count {
+            let start = header_len + index as usize * ON_DISK_SEGMENT_SIZE;
+            let record = &raw[start..start + ON_DISK_SEGMENT_SIZE];
+            payload.extend_from_slice(&dek.decrypt_segment(index as u64, &aad, record)?);
+        }
+        drop(raw);
 
-        let segment_bytes = self
-            .backend
-            .read_range(location_ref.blob_path(), fetch_start, prefix_end)
-            .await?;
-        Ok((header, up_to_seg, segment_bytes))
+        let payload_len = payload.len();
+        let toc_len =
+            format::parse_toc_footer(&payload[payload_len - TOC_FOOTER_SIZE..], payload_len)?;
+        let toc_start = payload_len - TOC_FOOTER_SIZE - toc_len;
+        let toc = format::decode_toc(&payload[toc_start..toc_start + toc_len])?;
+        let data_end = format::validate_toc(&toc, payload_len, toc_len)?;
+        format::validate_padding_zero(&payload, data_end, toc_start)?;
+        Ok((header, toc, payload))
     }
-}
 
-/// The chunk `[offset, end)` if the cached entry already covers it.
-///
-/// Returns `Ok(None)` when more segments have to be decoded first. A
-/// fully decoded blob that is shorter than the chunk is a hard error:
-/// there is nothing left to fetch.
-fn decoded_chunk(
-    entry: &BlobCacheEntry,
-    offset: usize,
-    end: usize,
-    location_ref: &BlobBlockLocation,
-) -> Result<Option<Vec<u8>>, BluError> {
-    match entry {
-        BlobCacheEntry::Empty => Ok(None),
-        BlobCacheEntry::Complete(data) => slice_chunk(data, offset, end, location_ref).map(Some),
-        BlobCacheEntry::V3Prefix(state) => {
-            let decoded = state.decoder.decompressed();
-            if end <= decoded.len() {
-                Ok(Some(decoded[offset..end].to_vec()))
-            } else {
-                Ok(None)
+    /// Reject a catalog header that disagrees with the object's header.
+    ///
+    /// A normal read prefers the catalog copy, so the two must never
+    /// diverge: a mismatch is a corrupt vault, not a fallback case.
+    pub fn verify_header_consistency(
+        catalog: &BlobHeader,
+        on_disk: &BlobHeader,
+    ) -> Result<(), BluError> {
+        if catalog.kek_version != on_disk.kek_version {
+            return Err(BluError::DecryptionFailed(format!(
+                "blob header kek_version mismatch: catalog {} vs object {}",
+                catalog.kek_version, on_disk.kek_version
+            )));
+        }
+        if catalog.wrapped_dek != on_disk.wrapped_dek {
+            return Err(BluError::DecryptionFailed(
+                "blob header wrapped DEK mismatch between catalog and object".into(),
+            ));
+        }
+        if catalog.segment_size != on_disk.segment_size {
+            return Err(BluError::DecryptionFailed(format!(
+                "blob header segment_size mismatch: catalog {} vs object {}",
+                catalog.segment_size, on_disk.segment_size
+            )));
+        }
+        if catalog.segment_count != on_disk.segment_count {
+            return Err(BluError::DecryptionFailed(format!(
+                "blob header segment_count mismatch: catalog {} vs object {}",
+                catalog.segment_count, on_disk.segment_count
+            )));
+        }
+        Ok(())
+    }
+
+    /// Probe and parse a blob's header, extending the probe when a legal
+    /// header is longer than the probe window.
+    async fn probe_header(&self, blob_path: &Path) -> Result<(BlobHeader, usize), BluError> {
+        let mut probe = self
+            .backend
+            .read_range(blob_path, 0, HEADER_PROBE_BYTES)
+            .await?;
+        if probe.len() >= 12 {
+            let wrapped_dek_len =
+                u32::from_le_bytes([probe[8], probe[9], probe[10], probe[11]]) as usize;
+            if wrapped_dek_len <= MAX_WRAPPED_DEK_BYTES {
+                let needed = format::header_size(wrapped_dek_len);
+                if needed > probe.len() {
+                    let tail = self
+                        .backend
+                        .read_range(blob_path, probe.len() as u64, needed as u64)
+                        .await?;
+                    probe.extend_from_slice(&tail);
+                }
             }
         }
+        format::read_header(&probe)
+    }
+
+    /// Fetch the on-disk segments `first..=last` and return their decrypted
+    /// plaintexts concatenated in index order.
+    async fn fetch_segments(
+        &self,
+        blob_path: &Path,
+        header: &BlobHeader,
+        first: u32,
+        last: u32,
+    ) -> Result<Vec<u8>, BluError> {
+        if first > last || last >= header.segment_count {
+            return Err(BluError::DecryptionFailed(format!(
+                "segment range {}..={} is outside a {} segment blob",
+                first, last, header.segment_count
+            )));
+        }
+        let header_len = header.header_size() as u64;
+        let start = header_len + first as u64 * ON_DISK_SEGMENT_SIZE as u64;
+        let end = header_len + (last as u64 + 1) * ON_DISK_SEGMENT_SIZE as u64;
+        let raw = self.backend.read_range(blob_path, start, end).await?;
+
+        let expected = (last - first + 1) as usize * ON_DISK_SEGMENT_SIZE;
+        if raw.len() != expected {
+            return Err(BluError::DecryptionFailed(format!(
+                "blob {} returned {} bytes for segments {}..={} (expected {})",
+                blob_path.display(),
+                raw.len(),
+                first,
+                last,
+                expected
+            )));
+        }
+
+        let dek = self
+            .keys
+            .unwrap_dek(&header.wrapped_dek, header.kek_version)?;
+        let mut plaintext = Vec::with_capacity(expected);
+        Self::decrypt_segments_into(&dek, header, first, last, &raw, &mut plaintext)?;
+        Ok(plaintext)
+    }
+
+    /// Decrypt `first..=last` out of `raw`, appending plaintexts in order.
+    fn decrypt_segments_into(
+        dek: &Dek,
+        header: &BlobHeader,
+        first: u32,
+        last: u32,
+        raw: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), BluError> {
+        let aad = header.segment_aad();
+        for index in first..=last {
+            let offset = (index - first) as usize * ON_DISK_SEGMENT_SIZE;
+            let record = &raw[offset..offset + ON_DISK_SEGMENT_SIZE];
+            out.extend_from_slice(&dek.decrypt_segment(index as u64, &aad, record)?);
+        }
+        Ok(())
+    }
+
+    fn cache_put(&self, key: SegmentKey, segment: Arc<[u8]>) {
+        let mut segment_cache = self
+            .segment_cache
+            .lock()
+            .expect("segment cache mutex poisoned");
+        segment_cache.put(key, segment);
     }
 }
 
-/// Copy the chunk `[offset, end)` out of decoded blob bytes.
-fn slice_chunk(
-    data: &[u8],
-    offset: usize,
-    end: usize,
-    location_ref: &BlobBlockLocation,
-) -> Result<Vec<u8>, BluError> {
-    if end > data.len() {
-        return Err(BluError::DecryptionFailed(format!(
-            "decoded prefix ({} bytes) does not cover chunk end {} for {}",
-            data.len(),
-            end,
-            location_ref.blob_path().display()
-        )));
-    }
-    Ok(data[offset..end].to_vec())
-}
-
-/// Map a gzip decoding failure onto a blob decryption error.
-fn gzip_error(e: std::io::Error) -> BluError {
-    BluError::DecryptionFailed(e.to_string())
-}
-
-/// The compressed-stream end offset recorded for a chunk. Only v3 blobs
-/// carry one.
-fn v3_compressed_end(location_ref: &BlobBlockLocation) -> Result<u64, BluError> {
-    location_ref.compressed_end.ok_or_else(|| {
+/// Slice an entry's stored payload out of the decrypted segments starting
+/// at `first`.
+fn slice_stored<'a>(
+    entry: &TocEntry,
+    plaintext: &'a [u8],
+    first: u32,
+) -> Result<&'a [u8], BluError> {
+    let start = (entry.payload_offset as usize)
+        .checked_sub(first as usize * SEGMENT_SIZE_USIZE)
+        .ok_or_else(|| {
+            BluError::DecryptionFailed("chunk offset precedes its segment span".into())
+        })?;
+    let end = start
+        .checked_add(entry.stored_len as usize)
+        .ok_or_else(|| BluError::DecryptionFailed("chunk extent overflows".into()))?;
+    plaintext.get(start..end).ok_or_else(|| {
         BluError::DecryptionFailed(format!(
-            "v3 blob chunk missing compressed_end: {}",
-            location_ref.blob_path().display()
+            "chunk extent {}..{} is outside the {} decrypted bytes",
+            start,
+            end,
+            plaintext.len()
         ))
     })
-}
-
-/// The last segment needed for a chunk whose compressed bytes end at
-/// `compressed_end`, validated against the blob's segment count.
-fn segment_for_chunk(header: &format::V3Header, compressed_end: u64) -> Result<u32, BluError> {
-    let last = last_segment_for(compressed_end, header.segment_size);
-    if last >= header.segment_count {
-        return Err(BluError::DecryptionFailed(format!(
-            "chunk compressed_end {} maps to segment {} but the blob has {} segments",
-            compressed_end, last, header.segment_count
-        )));
-    }
-    Ok(last)
-}
-
-/// Absolute end offset of the on-disk prefix covering segments
-/// `0..=up_to_seg`.
-fn prefix_end_offset(
-    header: &format::V3Header,
-    payload_offset: usize,
-    up_to_seg: u32,
-) -> Result<u64, BluError> {
-    (up_to_seg as u64 + 1)
-        .checked_mul(header.on_disk_segment_size() as u64)
-        .and_then(|n| n.checked_add(payload_offset as u64))
-        .ok_or_else(|| {
-            BluError::DecryptionFailed(format!(
-                "v3 segment prefix through segment {} overflows the address space",
-                up_to_seg
-            ))
-        })
 }
 
 #[cfg(test)]
@@ -547,19 +462,15 @@ mod test {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::blob::format::{ChunkCodec, TOC_FOOTER_SIZE, TOC_MAGIC};
     use crate::blob::test_support::test_keys;
-    use crate::blob::BlobBuffer;
-    use crate::catalog::BlobIndex;
-    use crate::compression::compress_with_progress;
-    use crate::dek_provider::encrypt_envelope_segmented;
-    use crate::hash;
-    use crate::io::Position;
-    use crate::storage::{BackendKind, Local};
+    use crate::blob::writer::seal_blob_v4;
+    use crate::hash::{self, Hash};
+    use crate::keys::kek::Kek;
+    use crate::storage::Local;
 
-    /// Deterministic incompressible bytes (splitmix64), so a blob's
-    /// compressed stream spans as many segments as its plaintext size
-    /// implies.
-    fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
+    /// Deterministic incompressible bytes (splitmix64).
+    fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len + 8);
         let mut state = seed;
         while out.len() < len {
@@ -573,91 +484,33 @@ mod test {
         out
     }
 
-    /// Write a v3 blob with a caller-chosen segment size and index the
-    /// given chunks against it.
-    ///
-    /// The normal seal path always uses [`DEFAULT_SEGMENT_SIZE`], so a
-    /// blob with many small segments has to be assembled directly.
-    async fn write_v3_blob(
-        backend: &BackendKind,
-        keys: &DekProvider,
-        chunks: &[Vec<u8>],
-        segment_size: usize,
-    ) -> (PathBuf, Vec<BlobBlockLocation>, Vec<Hash>) {
-        let mut data = Vec::new();
-        let mut endpoints = Vec::new();
-        for c in chunks {
-            data.extend_from_slice(c);
-            endpoints.push(data.len());
-        }
-        let (compressed, compressed_ends) = compress_with_progress(&data, &endpoints).unwrap();
-        let blob = encrypt_envelope_segmented(&compressed, segment_size, keys).unwrap();
-        let blob_hash = Hash::from(hash::multihash(&blob).to_bytes());
-        let path = backend.write_data(&blob_hash, blob).await.unwrap();
-
-        let mut locations = Vec::new();
-        let mut hashes = Vec::new();
-        let mut offset = 0;
-        for (i, c) in chunks.iter().enumerate() {
-            hashes.push(Hash::from(hash::multihash(c).to_bytes()));
-            locations.push(BlobBlockLocation::new_v3(
-                path.clone(),
-                Position {
-                    offset,
-                    size: c.len(),
-                },
-                compressed_ends[i],
-            ));
-            offset += c.len();
-        }
-        (path, locations, hashes)
+    fn chunk_hash(chunk: &[u8]) -> Hash {
+        Hash::from(hash::multihash(chunk).to_bytes())
     }
 
-    /// A multi-segment v3 blob on a local backend, with a byte counter so
-    /// tests can prove how much ciphertext a read actually moves.
-    struct V3Blob {
+    /// A blob stored on a local backend, with its geometry and packing.
+    struct Stored {
+        path: PathBuf,
+        header: BlobHeader,
+        entries: Vec<TocEntry>,
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
         local: Local,
         backend: BackendKind,
         keys: DekProvider,
-        path: PathBuf,
-        locations: Vec<BlobBlockLocation>,
-        chunks: Vec<Vec<u8>>,
-        header: format::V3Header,
-        payload_offset: usize,
-        whole_len: u64,
-        /// Keeps the backing directory alive for the blob's lifetime.
-        _datadir: tempfile::TempDir,
     }
 
-    impl V3Blob {
-        /// Write `count` distinct incompressible chunks as one blob with
-        /// `segment_size` byte segments.
-        async fn build(count: usize, chunk_len: usize, segment_size: usize, seed: u64) -> Self {
-            let datadir = tempdir().unwrap();
-            let local = Local::new(&datadir);
-            let backend = BackendKind::Local(local.clone());
-            let keys = test_keys();
-
-            let chunks: Vec<Vec<u8>> = (0..count)
-                .map(|i| pseudo_random_bytes(seed ^ i as u64, chunk_len))
-                .collect();
-            let (path, locations, _hashes) =
-                write_v3_blob(&backend, &keys, &chunks, segment_size).await;
-
-            let whole = local.read_data(&path).await.unwrap();
-            let (header, payload_offset) = format::read_header(&whole).unwrap();
-
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempdir().unwrap();
+            let local = Local::new(&dir);
             Self {
+                _dir: dir,
+                backend: BackendKind::Local(local.clone()),
                 local,
-                backend,
-                keys,
-                path,
-                locations,
-                chunks,
-                header,
-                payload_offset,
-                whole_len: whole.len() as u64,
-                _datadir: datadir,
+                keys: test_keys(),
             }
         }
 
@@ -665,543 +518,666 @@ mod test {
             EncBlobReader::new(self.keys.clone(), self.backend.clone())
         }
 
-        fn on_disk_path(&self) -> PathBuf {
-            self.local.datadir().join(&self.path)
+        async fn store(&self, chunks: Vec<Vec<u8>>) -> Stored {
+            let mut data = Vec::new();
+            let mut entries = Vec::new();
+            for chunk in &chunks {
+                let (stored, codec) = format::compress_chunk(chunk).unwrap();
+                entries.push(TocEntry {
+                    chunk_hash: chunk_hash(chunk),
+                    payload_offset: data.len() as u32,
+                    stored_len: stored.len() as u32,
+                    raw_len: chunk.len() as u32,
+                    codec: codec.to_u8(),
+                });
+                data.extend_from_slice(&stored);
+            }
+            let sealed = seal_blob_v4(data, entries.clone(), &self.keys).unwrap();
+            let path = self
+                .backend
+                .write_data(&sealed.blob_hash, sealed.encrypted_bytes)
+                .await
+                .unwrap();
+            Stored {
+                path,
+                header: sealed.header,
+                entries,
+            }
+        }
+
+        async fn put_raw(&self, bytes: Vec<u8>) -> PathBuf {
+            let hash = Hash::from(hash::multihash(&bytes).to_bytes());
+            self.backend.write_data(&hash, bytes).await.unwrap()
+        }
+
+        fn on_disk_path(&self, path: &Path) -> PathBuf {
+            self.local.datadir().join(path)
         }
     }
 
-    #[tokio::test]
-    async fn v3_multi_segment_round_trip_every_chunk() {
-        let datadir = tempdir().unwrap();
-        let backend = BackendKind::Local(Local::new(&datadir));
-        let keys = test_keys();
-
-        // Six ~256 KiB incompressible chunks => ~1.5 MiB compressed,
-        // spanning several 512 KiB segments in a single blob.
-        let chunk_len = 256 * 1024;
-        let chunks: Vec<Vec<u8>> = (0..6)
-            .map(|i| pseudo_random_bytes(0x9e37_79b9_7f4a_7c15 ^ i as u64, chunk_len))
-            .collect();
-
-        let mut idx = BlobIndex::new();
-        let mut blob_buf = BlobBuffer::new(&backend, keys.clone());
-        let mut hashes = Vec::new();
-        for c in &chunks {
-            let h = Hash::from(hash::multihash(c).to_bytes());
-            hashes.push(h);
-            blob_buf.add_chunk(c, &mut idx).await.unwrap();
-        }
-        blob_buf.finalize(&mut idx).await.unwrap();
-
-        // Single blob written in v3 format.
-        assert_eq!(idx.count_blob_files(), 1);
-        let first_loc = idx.get_block_location_ref(&hashes[0]).unwrap();
-        let raw = backend.read_data(first_loc.blob_path()).await.unwrap();
-        assert_eq!(format::peek_version(&raw), Some(format::FORMAT_VERSION_V3));
-        let (header, _) = format::read_header(&raw).unwrap();
-        assert!(
-            header.segment_count > 1,
-            "expected multiple segments, got {}",
-            header.segment_count
-        );
-
-        // Every chunk has a Some, monotonically increasing compressed_end.
-        let mut prev_ce = 0u64;
-        for h in &hashes {
-            let loc = idx.get_block_location_ref(h).unwrap();
-            let ce = loc
-                .compressed_end
-                .expect("v3 chunk must have compressed_end");
-            assert!(ce >= prev_ce, "compressed_end must be non-decreasing");
-            prev_ce = ce;
-        }
-
-        // Read every chunk back byte-for-byte through the reader.
-        let reader = EncBlobReader::new(keys.clone(), backend.clone());
-        for (h, expected) in hashes.iter().zip(chunks.iter()) {
-            let loc = idx.get_block_location_ref(h).unwrap();
-            let got = reader.get_bytes(&loc).await.unwrap();
-            assert_eq!(&got, expected, "chunk round-trip mismatch");
-        }
+    /// Encrypt an exact-geometry payload with a fresh DEK, bypassing the
+    /// writer's own ToC construction. Used to build deliberately malformed
+    /// but validly authenticated blobs.
+    fn seal_raw_payload(
+        keys: &DekProvider,
+        payload: Vec<u8>,
+        segment_count: u32,
+    ) -> (Vec<u8>, BlobHeader) {
+        let (dek, wrapped_dek, kek_version) = keys.wrap_dek().unwrap();
+        let header = BlobHeader {
+            kek_version,
+            wrapped_dek,
+            segment_size: format::SEGMENT_SIZE,
+            segment_count,
+        };
+        let mut out = Vec::with_capacity(header.total_size());
+        format::write_header(
+            &mut out,
+            header.kek_version,
+            &header.wrapped_dek,
+            header.segment_size,
+            header.segment_count,
+        )
+        .unwrap();
+        dek.encrypt_segments_into(&payload, &header.segment_aad(), &mut out)
+            .unwrap();
+        (out, header)
     }
 
     #[tokio::test]
-    async fn v3_front_chunk_needs_fewer_segments_than_tail() {
-        let datadir = tempdir().unwrap();
-        let backend = BackendKind::Local(Local::new(&datadir));
-        let keys = test_keys();
-
-        let chunk_len = 256 * 1024;
-        let chunks: Vec<Vec<u8>> = (0..6)
-            .map(|i| pseudo_random_bytes(0x1234_5678 ^ i as u64, chunk_len))
+    async fn exact_read_fetches_only_the_covering_segments() {
+        let fixture = Fixture::new();
+        let chunks: Vec<Vec<u8>> = (0..4u64)
+            .map(|i| pseudo_random(0x1000 + i, 512 * 1024))
             .collect();
+        let stored = fixture.store(chunks.clone()).await;
+        assert_eq!(stored.header.segment_count, 64, "expected a 4 MiB rung");
 
-        let mut idx = BlobIndex::new();
-        let mut blob_buf = BlobBuffer::new(&backend, keys.clone());
-        let mut hashes = Vec::new();
-        for c in &chunks {
-            hashes.push(Hash::from(hash::multihash(c).to_bytes()));
-            blob_buf.add_chunk(c, &mut idx).await.unwrap();
-        }
-        blob_buf.finalize(&mut idx).await.unwrap();
+        let entry = &stored.entries[3];
+        let (first, last) = segment_span_for_entry(entry).unwrap();
+        assert_eq!((first, last), (24, 31));
 
-        let raw = backend
-            .read_data(idx.get_block_location_ref(&hashes[0]).unwrap().blob_path())
+        let reader = fixture.reader();
+        let before_calls = fixture.local.read_calls();
+        let before_bytes = fixture.local.bytes_read();
+        let got = reader
+            .read_chunk_exact(&stored.path, &stored.header, entry)
             .await
             .unwrap();
-        let (header, _) = format::read_header(&raw).unwrap();
+        assert_eq!(got, chunks[3]);
 
-        // The front chunk's covering-segment index must be strictly
-        // smaller than the tail chunk's: the front chunk fetches a
-        // shorter compressed prefix. This uses the exact helper the
-        // reader uses to decide how many segments to decrypt.
-        let front_ce = idx
-            .get_block_location_ref(&hashes[0])
-            .unwrap()
-            .compressed_end
-            .unwrap();
-        let tail_ce = idx
-            .get_block_location_ref(hashes.last().unwrap())
-            .unwrap()
-            .compressed_end
-            .unwrap();
-
-        let front_seg = last_segment_for(front_ce, header.segment_size);
-        let tail_seg = last_segment_for(tail_ce, header.segment_size);
-        assert!(
-            front_seg < tail_seg,
-            "front chunk should need fewer segments: front={} tail={}",
-            front_seg,
-            tail_seg
+        let calls = fixture.local.read_calls() - before_calls;
+        let bytes = fixture.local.bytes_read() - before_bytes;
+        assert_eq!(calls, 1, "an exact read is one range GET");
+        assert_eq!(
+            bytes,
+            (last - first + 1) as u64 * ON_DISK_SEGMENT_SIZE as u64,
+            "the fetch must be exactly the covering segments"
+        );
+        assert_eq!(
+            bytes,
+            format::ON_DISK_SEGMENT_SIZE as u64 * 8,
+            "8 on-disk segments for a 512 KiB chunk"
         );
     }
 
     #[tokio::test]
-    async fn v2_blob_still_reads_via_v2_branch() {
-        use crate::compression::compress;
-        use crate::dek_provider::encrypt_envelope;
-        use crate::v2format::FileType;
-
-        let datadir = tempdir().unwrap();
-        let backend = BackendKind::Local(Local::new(&datadir));
-        let keys = test_keys();
-
-        // Manually write a v2 blob: compress a payload, seal it as a
-        // single v2 box, store it, and index the chunk with
-        // compressed_end = None (v2 marker).
-        let payload = b"legacy v2 blob payload that predates segmentation".to_vec();
-        let compressed = compress(&payload).unwrap();
-        let encrypted = encrypt_envelope(&compressed, FileType::Blob, &keys).unwrap();
-        assert_eq!(format::peek_version(&encrypted), Some(2));
-
-        let blob_hash = Hash::from(hash::multihash(&encrypted).to_bytes());
-        backend.write_data(&blob_hash, encrypted).await.unwrap();
-        let path = storage::path_for(&blob_hash).unwrap();
-
-        let location = BlobBlockLocation::new(
-            path,
-            Position {
-                offset: 0,
-                size: payload.len(),
-            },
-        );
-        assert_eq!(location.compressed_end, None);
-
-        let reader = EncBlobReader::new(keys.clone(), backend.clone());
-        let got = reader.get_bytes(&location).await.unwrap();
-        assert_eq!(got, payload);
-    }
-
-    #[tokio::test]
-    async fn v3_front_chunk_fetches_fewer_bytes_than_whole_blob() {
-        // Reading a front chunk of a multi-segment v3 blob fetches
-        // strictly fewer backend bytes than the whole blob. Instrument
-        // the Local backend's byte counter to measure it
-        // deterministically (no wall-clock).
-        let datadir = tempdir().unwrap();
-        let local = Local::new(&datadir);
-        let backend = BackendKind::Local(local.clone());
-        let keys = test_keys();
-
-        // Eight ~256 KiB incompressible chunks => a compressed stream
-        // spanning several 512 KiB segments in a single blob.
-        let chunk_len = 256 * 1024;
-        let chunks: Vec<Vec<u8>> = (0..8)
-            .map(|i| pseudo_random_bytes(0xabcd_1234 ^ i as u64, chunk_len))
+    async fn windowed_read_aligns_to_eight_segments_and_caches() {
+        let fixture = Fixture::new();
+        // 40 x 16 KiB chunks span segments 0..=9 of a 1 MiB blob.
+        let chunks: Vec<Vec<u8>> = (0..40u64)
+            .map(|i| pseudo_random(0x2000 + i, 16 * 1024))
             .collect();
+        let stored = fixture.store(chunks.clone()).await;
+        assert_eq!(stored.header.segment_count, 16);
 
-        let mut idx = BlobIndex::new();
-        let mut blob_buf = BlobBuffer::new(&backend, keys.clone());
-        let mut hashes = Vec::new();
-        for c in &chunks {
-            hashes.push(Hash::from(hash::multihash(c).to_bytes()));
-            blob_buf.add_chunk(c, &mut idx).await.unwrap();
-        }
-        blob_buf.finalize(&mut idx).await.unwrap();
+        let reader = fixture.reader();
+        let before_calls = fixture.local.read_calls();
+        let before_bytes = fixture.local.bytes_read();
 
-        // Confirm a single multi-segment v3 blob.
-        let front_loc = idx.get_block_location_ref(&hashes[0]).unwrap();
-        let whole_blob = backend.read_data(front_loc.blob_path()).await.unwrap();
-        let (header, _) = format::read_header(&whole_blob).unwrap();
-        assert!(header.segment_count > 1, "test needs multiple segments");
-        let whole_blob_len = whole_blob.len() as u64;
-
-        // Fresh reader against a fresh counter: read only the front
-        // chunk and measure the bytes the backend served.
-        let baseline = local.bytes_read();
-        let reader = EncBlobReader::new(keys.clone(), backend.clone());
-        let got = reader.get_bytes(&front_loc).await.unwrap();
-        assert_eq!(&got, &chunks[0], "front chunk must round-trip");
-
-        let fetched = local.bytes_read() - baseline;
-        assert!(
-            fetched < whole_blob_len,
-            "front chunk fetched {} bytes, expected strictly less than whole blob {}",
-            fetched,
-            whole_blob_len
-        );
-    }
-
-    #[tokio::test]
-    async fn v3_sequential_read_does_not_refetch_prefix() {
-        // 128 segments of 8 KiB: the same segment count as a 64 MiB blob
-        // at the default segment size, where a re-fetching reader would
-        // move roughly 64x the ciphertext.
-        let blob = V3Blob::build(128, 8 * 1024, 8 * 1024, 0x9e37_79b9_7f4a_7c15).await;
-        assert!(
-            blob.header.segment_count >= 128,
-            "test needs at least 128 segments, got {}",
-            blob.header.segment_count
-        );
-
-        let baseline = blob.local.bytes_read();
-        let reader = blob.reader();
-        for (i, expected) in blob.chunks.iter().enumerate() {
-            let got = reader.get_bytes(&blob.locations[i]).await.unwrap();
-            assert_eq!(&got, expected, "chunk {} round-trip mismatch", i);
+        for index in 0..28usize {
+            let got = reader
+                .read_chunk_windowed(&stored.path, &stored.header, &stored.entries[index])
+                .await
+                .unwrap();
+            assert_eq!(got, chunks[index], "chunk {} mismatch", index);
         }
 
-        let fetched = blob.local.bytes_read() - baseline;
-        assert!(fetched > 0, "sequential read fetched nothing");
-        assert!(
-            fetched <= blob.whole_len,
-            "sequential read fetched {} bytes for a {} byte blob: segments were re-fetched",
-            fetched,
-            blob.whole_len
+        let calls = fixture.local.read_calls() - before_calls;
+        let bytes = fixture.local.bytes_read() - before_bytes;
+        assert_eq!(calls, 1, "chunks 0..28 share the first 512 KiB window");
+        assert_eq!(
+            bytes,
+            SERVE_WINDOW_SEGMENTS as u64 * ON_DISK_SEGMENT_SIZE as u64,
+            "one aligned eight-segment window"
+        );
+        assert_eq!(reader.cache_len(), 8);
+
+        // Chunk 32 lives in the second window, which is clamped to K.
+        let got = reader
+            .read_chunk_windowed(&stored.path, &stored.header, &stored.entries[32])
+            .await
+            .unwrap();
+        assert_eq!(got, chunks[32]);
+        let calls = fixture.local.read_calls() - before_calls;
+        assert_eq!(calls, 2, "the second window is one more GET");
+        assert_eq!(reader.cache_len(), 16);
+
+        // Re-reading everything costs no backend read at all.
+        let before_calls = fixture.local.read_calls();
+        for index in [0usize, 5, 20, 39] {
+            let got = reader
+                .read_chunk_windowed(&stored.path, &stored.header, &stored.entries[index])
+                .await
+                .unwrap();
+            assert_eq!(got, chunks[index]);
+        }
+        assert_eq!(
+            fixture.local.read_calls(),
+            before_calls,
+            "a cached chunk must not touch the backend"
         );
     }
 
     #[tokio::test]
-    async fn v3_out_of_order_read_does_not_refetch_prefix() {
-        let blob = V3Blob::build(16, 16 * 1024, 16 * 1024, 0x1234_5678_9abc_def0).await;
-        assert!(
-            blob.header.segment_count > 4,
-            "test needs several segments, got {}",
-            blob.header.segment_count
-        );
+    async fn window_fetch_is_clamped_to_the_segment_count() {
+        let fixture = Fixture::new();
+        // Fill the 1 MiB rung so the last chunk ends in the final segment.
+        // Stored lengths come from the real codec, so the packing decision
+        // and the seal agree.
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut total = 0usize;
+        let mut seed = 0x3000u64;
+        loop {
+            let chunk = pseudo_random(seed, 4000);
+            let (stored, _) = format::compress_chunk(&chunk).unwrap();
+            let entries_after = chunks.len() + 1;
+            let footprint = total
+                + stored.len()
+                + format::max_toc_encoded_bytes(entries_after)
+                + TOC_FOOTER_SIZE;
+            if footprint + 200 > format::payload_size(16) {
+                break;
+            }
+            total += stored.len();
+            seed += 1;
+            chunks.push(chunk);
+        }
+        let stored = fixture.store(chunks.clone()).await;
+        assert_eq!(stored.header.segment_count, 16);
 
-        let baseline = blob.local.bytes_read();
-        let reader = blob.reader();
-
-        // Middle chunk: fetch a deep prefix.
-        let middle = blob.chunks.len() / 2;
-        let got = reader.get_bytes(&blob.locations[middle]).await.unwrap();
-        assert_eq!(got, blob.chunks[middle], "middle chunk mismatch");
-        let after_middle = blob.local.bytes_read() - baseline;
-
-        // Front chunk: already inside the cached prefix, no fetch at all.
-        let got = reader.get_bytes(&blob.locations[0]).await.unwrap();
-        assert_eq!(got, blob.chunks[0], "front chunk mismatch");
+        let last = stored.entries.len() - 1;
+        let (first, span_last) = segment_span_for_entry(&stored.entries[last]).unwrap();
         assert_eq!(
-            blob.local.bytes_read() - baseline,
-            after_middle,
-            "reading an already-decoded front chunk must not touch the backend"
+            span_last,
+            stored.header.segment_count - 1,
+            "test needs the tail segment"
         );
+        let window_start = (first / SERVE_WINDOW_SEGMENTS) * SERVE_WINDOW_SEGMENTS;
+        let window_end = (window_start + SERVE_WINDOW_SEGMENTS).min(stored.header.segment_count);
+        assert_eq!(window_end, stored.header.segment_count);
 
-        // Tail chunk: extend the prefix with the remaining segments.
-        let tail = blob.chunks.len() - 1;
-        let got = reader.get_bytes(&blob.locations[tail]).await.unwrap();
-        assert_eq!(got, blob.chunks[tail], "tail chunk mismatch");
-
-        // Front chunk again, still from the cache.
-        let after_tail = blob.local.bytes_read() - baseline;
-        let got = reader.get_bytes(&blob.locations[0]).await.unwrap();
-        assert_eq!(got, blob.chunks[0], "front chunk mismatch on re-read");
+        let reader = fixture.reader();
+        let before = fixture.local.bytes_read();
+        let got = reader
+            .read_chunk_windowed(&stored.path, &stored.header, &stored.entries[last])
+            .await
+            .unwrap();
+        assert_eq!(got, chunks[last]);
         assert_eq!(
-            blob.local.bytes_read() - baseline,
-            after_tail,
-            "re-reading a decoded chunk must not touch the backend"
-        );
-
-        let fetched = blob.local.bytes_read() - baseline;
-        assert!(
-            fetched <= blob.whole_len,
-            "out-of-order read fetched {} bytes for a {} byte blob",
-            fetched,
-            blob.whole_len
+            fixture.local.bytes_read() - before,
+            (window_end - window_start) as u64 * ON_DISK_SEGMENT_SIZE as u64
         );
     }
 
     #[tokio::test]
-    async fn v3_concurrent_reads_deduplicate_fetches() {
-        let blob = V3Blob::build(24, 16 * 1024, 16 * 1024, 0x0f1e_2d3c_4b5a_6978).await;
-        assert!(
-            blob.header.segment_count > 8,
-            "test needs several segments, got {}",
-            blob.header.segment_count
-        );
+    async fn segment_cache_respects_the_byte_budget() {
+        let fixture = Fixture::new();
+        let chunks: Vec<Vec<u8>> = (0..8u64)
+            .map(|i| pseudo_random(0x4000 + i, 16 * 1024))
+            .collect();
+        let stored = fixture.store(chunks.clone()).await;
 
-        let baseline = blob.local.bytes_read();
-        let reader = Arc::new(blob.reader());
+        // One segment of budget: every window evicts the previous one.
+        let reader = EncBlobReader::with_cache_bytes(
+            fixture.keys.clone(),
+            fixture.backend.clone(),
+            SEGMENT_SIZE_USIZE,
+        );
+        for chunk in [0usize, 4, 7] {
+            let got = reader
+                .read_chunk_windowed(&stored.path, &stored.header, &stored.entries[chunk])
+                .await
+                .unwrap();
+            assert_eq!(got, chunks[chunk]);
+            assert!(
+                reader.cache_len() <= 1,
+                "a one-segment budget must hold at most one segment"
+            );
+        }
+
+        // A zero budget still clamps to one segment rather than panicking.
+        let reader =
+            EncBlobReader::with_cache_bytes(fixture.keys.clone(), fixture.backend.clone(), 0);
+        let got = reader
+            .read_chunk_windowed(&stored.path, &stored.header, &stored.entries[0])
+            .await
+            .unwrap();
+        assert_eq!(got, chunks[0]);
+        assert!(reader.cache_len() <= 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_windowed_reads_survive_a_one_segment_cache() {
+        let fixture = Fixture::new();
+        let chunks: Vec<Vec<u8>> = (0..48u64)
+            .map(|i| pseudo_random(0x9100 + i, 12 * 1024))
+            .collect();
+        let stored = fixture.store(chunks.clone()).await;
+        assert_eq!(stored.header.segment_count, 16);
+
+        // A one-segment budget keeps constant eviction pressure on every
+        // window, so any snapshot that re-queried the cache would see
+        // already-resolved slots vanish.
+        let reader = Arc::new(EncBlobReader::with_cache_bytes(
+            fixture.keys.clone(),
+            fixture.backend.clone(),
+            SEGMENT_SIZE_USIZE,
+        ));
 
         let mut tasks = Vec::new();
-        for i in 0..blob.chunks.len() {
-            let reader = reader.clone();
-            let location = blob.locations[i].clone();
-            let expected = blob.chunks[i].clone();
+        for (index, expected) in chunks.iter().enumerate() {
+            let reader = Arc::clone(&reader);
+            let path = stored.path.clone();
+            let header = stored.header.clone();
+            let entry = stored.entries[index].clone();
+            let expected = expected.clone();
             tasks.push(tokio::spawn(async move {
-                let got = reader.get_bytes(&location).await.unwrap();
-                assert_eq!(got, expected, "concurrent chunk {} mismatch", i);
+                let got = reader
+                    .read_chunk_windowed(&path, &header, &entry)
+                    .await
+                    .unwrap_or_else(|e| panic!("chunk {} failed: {}", index, e));
+                assert_eq!(got, expected, "chunk {} plaintext mismatch", index);
             }));
         }
         for task in tasks {
             task.await.unwrap();
         }
 
-        let fetched = blob.local.bytes_read() - baseline;
         assert!(
-            fetched <= blob.whole_len,
-            "concurrent reads fetched {} bytes for a {} byte blob: dedupe failed",
-            fetched,
-            blob.whole_len
+            reader.cache_len() <= 1,
+            "a one-segment budget must hold at most one segment"
         );
     }
 
     #[tokio::test]
-    async fn v3_small_blob_inside_probe_fetches_once() {
-        // A blob smaller than the header probe window: the probe already
-        // holds every segment, so nothing is fetched twice.
-        let datadir = tempdir().unwrap();
-        let local = Local::new(&datadir);
-        let backend = BackendKind::Local(local.clone());
-        let keys = test_keys();
+    async fn recovers_a_single_segment_tail_toc() {
+        let fixture = Fixture::new();
+        let chunks: Vec<Vec<u8>> = (0..40u64)
+            .map(|i| pseudo_random(0x5000 + i, 16 * 1024))
+            .collect();
+        let stored = fixture.store(chunks.clone()).await;
 
-        let chunk = pseudo_random_bytes(0x1111_2222_3333_4444, 100);
-        let (path, locations, _hashes) =
-            write_v3_blob(&backend, &keys, std::slice::from_ref(&chunk), 32).await;
-        let whole_blob_len = local.read_data(&path).await.unwrap().len() as u64;
+        // No catalog at all: the object alone must answer.
+        let reader = fixture.reader();
+        let (header, toc) = reader.recover_header_and_toc(&stored.path).await.unwrap();
+        assert_eq!(header, stored.header);
+        assert_eq!(toc.entries, stored.entries);
+        let toc_len = format::encode_toc(&toc).unwrap().len();
         assert!(
-            whole_blob_len < V3_HEADER_PROBE_BYTES,
-            "test needs a blob smaller than the {} byte probe, got {}",
-            V3_HEADER_PROBE_BYTES,
-            whole_blob_len
+            toc_len + TOC_FOOTER_SIZE <= SEGMENT_SIZE_USIZE,
+            "test needs a single-segment ToC"
         );
 
-        let baseline = local.bytes_read();
-        let reader = EncBlobReader::new(keys.clone(), backend.clone());
-        let got = reader.get_bytes(&locations[0]).await.unwrap();
-        assert_eq!(got, chunk, "small blob chunk mismatch");
+        // Every chunk is readable through the recovered geometry.
+        for (index, chunk) in chunks.iter().enumerate() {
+            let got = reader
+                .read_chunk_exact(&stored.path, &header, &toc.entries[index])
+                .await
+                .unwrap();
+            assert_eq!(&got, chunk, "chunk {} mismatch after recovery", index);
+        }
+    }
 
-        let fetched = local.bytes_read() - baseline;
+    #[tokio::test]
+    async fn recovers_a_multi_segment_tail_toc() {
+        let fixture = Fixture::new();
+        // 1,500 tiny chunks put the ToC past one 64 KiB segment.
+        let chunks: Vec<Vec<u8>> = (0..1_500u64)
+            .map(|i| pseudo_random(0x6000 + i, 300))
+            .collect();
+        let stored = fixture.store(chunks.clone()).await;
+
+        let toc_len = format::encode_toc_entries(&stored.entries, format::TOC_VERSION)
+            .unwrap()
+            .len();
         assert!(
-            fetched <= whole_blob_len,
-            "small blob fetched {} bytes for a {} byte blob",
-            fetched,
-            whole_blob_len
+            toc_len > SEGMENT_SIZE_USIZE,
+            "test needs a multi-segment ToC, got {} bytes",
+            toc_len
         );
+        assert!(toc_len <= format::MAX_TOC_BYTES);
 
-        // A second read is a pure cache hit.
-        let after_first = local.bytes_read();
-        let got = reader.get_bytes(&locations[0]).await.unwrap();
-        assert_eq!(got, chunk, "small blob chunk mismatch on re-read");
+        let reader = fixture.reader();
+        let (header, toc) = reader.recover_header_and_toc(&stored.path).await.unwrap();
+        assert_eq!(header, stored.header);
+        assert_eq!(toc.entries.len(), 1_500);
+
+        // Full-blob verification decodes every chunk, padding included.
+        let (full_header, full_toc, payload) = reader
+            .read_and_verify_full_blob(&stored.path)
+            .await
+            .unwrap();
+        assert_eq!(full_header, stored.header);
+        assert_eq!(full_toc.entries.len(), 1_500);
+        for (entry, chunk) in full_toc.entries.iter().zip(chunks.iter()) {
+            let start = entry.payload_offset as usize;
+            let end = start + entry.stored_len as usize;
+            let decoded = format::decode_chunk_payload(entry, &payload[start..end]).unwrap();
+            assert_eq!(&decoded, chunk);
+        }
+
+        // Spot-check the O(1) path at the front, middle, and tail.
+        for index in [0usize, 750, 1_499] {
+            let got = reader
+                .read_chunk_exact(&stored.path, &header, &toc.entries[index])
+                .await
+                .unwrap();
+            assert_eq!(got, chunks[index]);
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_toc_len_is_rejected_before_fetching_preceding_segments() {
+        let fixture = Fixture::new();
+        let chunks: Vec<Vec<u8>> = (0..1_500u64)
+            .map(|i| pseudo_random(0x7000 + i, 300))
+            .collect();
+        let stored = fixture.store(chunks).await;
+
+        // Decrypt the payload so the footer can be rewritten and resealed
+        // under the same keys: the AEAD stays valid, only the ToC length
+        // is hostile.
+        let (_, _, mut payload) = fixture
+            .reader()
+            .read_and_verify_full_blob(&stored.path)
+            .await
+            .unwrap();
+        let payload_len = payload.len();
+        let bad_len = (format::MAX_TOC_BYTES + 1) as u32;
+        payload[payload_len - TOC_FOOTER_SIZE..payload_len - 4]
+            .copy_from_slice(&bad_len.to_le_bytes());
+        assert_eq!(&payload[payload_len - 4..], &TOC_MAGIC);
+
+        let (bytes, _header) =
+            seal_raw_payload(&fixture.keys, payload, stored.header.segment_count);
+        let path = fixture.put_raw(bytes).await;
+
+        let reader = fixture.reader();
+        let before_calls = fixture.local.read_calls();
+        let err = reader
+            .recover_header_and_toc(&path)
+            .await
+            .expect_err("a ToC length over the cap must be refused");
+        assert!(
+            err.to_string().contains("exceeds"),
+            "expected the ToC length bound, got: {err}"
+        );
         assert_eq!(
-            local.bytes_read(),
-            after_first,
-            "cached small blob must not re-fetch"
+            fixture.local.read_calls() - before_calls,
+            2,
+            "only the header probe and the tail segment may be fetched"
         );
     }
 
     #[tokio::test]
-    async fn v3_corrupt_extension_segment_errors_cleanly_without_poisoning_cache() {
-        let blob = V3Blob::build(16, 16 * 1024, 16 * 1024, 0xaaaa_0000).await;
-        let header = &blob.header;
-        assert!(header.segment_count > 4, "test needs several segments");
+    async fn full_verification_rejects_corrupt_padding_that_chunk_reads_ignore() {
+        let fixture = Fixture::new();
+        let chunks: Vec<Vec<u8>> = (0..4u64)
+            .map(|i| pseudo_random(0x8000 + i, 16 * 1024))
+            .collect();
+        let stored = fixture.store(chunks.clone()).await;
 
-        let on_disk = std::fs::read(blob.on_disk_path()).unwrap();
-        let front_seg = last_segment_for(
-            blob.locations[0].compressed_end.unwrap(),
-            header.segment_size,
-        );
-        let later = blob.locations.len() - 2;
-        let later_seg = last_segment_for(
-            blob.locations[later].compressed_end.unwrap(),
-            header.segment_size,
-        );
-        assert!(
-            later_seg > front_seg,
-            "test needs a later chunk past the front prefix: front seg {} later seg {}",
-            front_seg,
-            later_seg
-        );
+        let reader = fixture.reader();
+        let (_, _, mut payload) = reader
+            .read_and_verify_full_blob(&stored.path)
+            .await
+            .unwrap();
+        let payload_len = payload.len();
+        let toc_len =
+            format::parse_toc_footer(&payload[payload_len - TOC_FOOTER_SIZE..], payload_len)
+                .unwrap();
+        let toc_start = payload_len - TOC_FOOTER_SIZE - toc_len;
+        let data_end = stored
+            .entries
+            .iter()
+            .map(|e| e.payload_offset as usize + e.stored_len as usize)
+            .max()
+            .unwrap();
+        assert!(toc_start > data_end + 1, "test needs a padding gap");
 
-        let reader = blob.reader();
-
-        // Decode the front chunk first, so the reader caches a prefix.
-        let got = reader.get_bytes(&blob.locations[0]).await.unwrap();
-        assert_eq!(got, blob.chunks[0], "front chunk mismatch");
-
-        // Corrupt the segment the later chunk needs but the cached
-        // prefix does not cover.
-        let tamper_at =
-            blob.payload_offset + later_seg as usize * header.on_disk_segment_size() + 3;
-        let mut corrupt = on_disk.clone();
-        corrupt[tamper_at] ^= 0xFF;
-        std::fs::write(blob.on_disk_path(), &corrupt).unwrap();
+        // Flip one padding byte, inside the authenticated payload.
+        payload[data_end + 1] ^= 0xFF;
+        let (bytes, resealed) =
+            seal_raw_payload(&fixture.keys, payload, stored.header.segment_count);
+        let path = fixture.put_raw(bytes).await;
 
         let err = reader
-            .get_bytes(&blob.locations[later])
+            .read_and_verify_full_blob(&path)
             .await
-            .expect_err("reading a corrupted extension segment must fail");
+            .expect_err("non-zero padding must fail full verification");
+        assert!(
+            err.to_string().contains("non-zero"),
+            "expected a padding error, got: {err}"
+        );
+
+        // An O(1) chunk read never touches the padding gap, so it still
+        // returns the correct plaintext.
+        let got = reader
+            .read_chunk_exact(&path, &resealed, &stored.entries[0])
+            .await
+            .unwrap();
+        assert_eq!(got, chunks[0]);
+    }
+
+    #[tokio::test]
+    async fn refuses_pre_v4_blobs_outright() {
+        let fixture = Fixture::new();
+
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(&format::MAGIC_BLOB);
+        v2.extend_from_slice(&2u16.to_le_bytes());
+        v2.extend_from_slice(&[0u8; 200]);
+        let v2_path = fixture.put_raw(v2).await;
+
+        let mut v3 = Vec::new();
+        v3.extend_from_slice(&format::MAGIC_BLOB);
+        v3.extend_from_slice(&3u16.to_le_bytes());
+        v3.extend_from_slice(&[0u8; 200]);
+        let v3_path = fixture.put_raw(v3).await;
+
+        let reader = fixture.reader();
+        for path in [&v2_path, &v3_path] {
+            let err = reader
+                .recover_header_and_toc(path)
+                .await
+                .expect_err("a pre-v4 blob must be refused");
+            assert!(
+                err.to_string().contains("pre-v4"),
+                "expected a pre-v4 refusal, got: {err}"
+            );
+
+            let err = reader
+                .read_and_verify_full_blob(path)
+                .await
+                .expect_err("a pre-v4 blob must be refused");
+            assert!(
+                err.to_string().contains("pre-v4"),
+                "expected a pre-v4 refusal, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_consistency_rejects_any_mismatch() {
+        let base = BlobHeader {
+            kek_version: 0,
+            wrapped_dek: vec![0xAA; 60],
+            segment_size: format::SEGMENT_SIZE,
+            segment_count: 16,
+        };
+        EncBlobReader::verify_header_consistency(&base, &base.clone()).unwrap();
+
+        let mut other = base.clone();
+        other.kek_version = 1;
+        assert!(EncBlobReader::verify_header_consistency(&base, &other).is_err());
+
+        let mut other = base.clone();
+        other.wrapped_dek[0] ^= 0xFF;
+        assert!(EncBlobReader::verify_header_consistency(&base, &other).is_err());
+
+        let mut other = base.clone();
+        other.segment_size = 32_768;
+        assert!(EncBlobReader::verify_header_consistency(&base, &other).is_err());
+
+        let mut other = base.clone();
+        other.segment_count = 32;
+        assert!(EncBlobReader::verify_header_consistency(&base, &other).is_err());
+    }
+
+    #[tokio::test]
+    async fn kek_rotation_only_rewraps_the_header() {
+        let fixture = Fixture::new();
+        let chunks: Vec<Vec<u8>> = (0..4u64)
+            .map(|i| pseudo_random(0x9000 + i, 16 * 1024))
+            .collect();
+        let stored = fixture.store(chunks.clone()).await;
+
+        let on_disk = fixture.on_disk_path(&stored.path);
+        let raw = std::fs::read(&on_disk).unwrap();
+
+        // Re-wrap the same DEK under a new KEK and rewrite only the
+        // header fields the contract says rotation may touch.
+        let dek = fixture
+            .keys
+            .unwrap_dek(&stored.header.wrapped_dek, stored.header.kek_version)
+            .unwrap();
+        let rotated_kek = Kek::generate();
+        let rotated_wrapped = dek.wrap(&rotated_kek).unwrap();
+        let mut rotated = Vec::new();
+        format::write_header(
+            &mut rotated,
+            1,
+            &rotated_wrapped,
+            stored.header.segment_size,
+            stored.header.segment_count,
+        )
+        .unwrap();
+        rotated.extend_from_slice(&raw[stored.header.header_size()..]);
+
+        let (new_header, header_len) = format::read_header(&rotated).unwrap();
+        assert_eq!(new_header.kek_version, 1);
+        assert_eq!(header_len, new_header.header_size());
+
+        let path = fixture.put_raw(rotated).await;
+        let rotated_keys = DekProvider::Local {
+            kek: rotated_kek,
+            kek_version: 1,
+        };
+        let reader = EncBlobReader::new(rotated_keys, fixture.backend.clone());
+        for (entry, chunk) in stored.entries.iter().zip(chunks.iter()) {
+            let got = reader
+                .read_chunk_exact(&path, &new_header, entry)
+                .await
+                .unwrap();
+            assert_eq!(&got, chunk, "rotation must preserve every segment tag");
+        }
+
+        // The old provider still has the wrong KEK version for the object.
+        let old_reader = fixture.reader();
+        assert!(old_reader
+            .read_chunk_exact(&path, &new_header, &stored.entries[0])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn segment_tamper_and_geometry_tamper_fail_authentication() {
+        let fixture = Fixture::new();
+        // Ten 20 KiB chunks fill segments 0..=3 of a 1 MiB blob.
+        let chunks: Vec<Vec<u8>> = (0..10u64)
+            .map(|i| pseudo_random(0xa000 + i, 20 * 1024))
+            .collect();
+        let stored = fixture.store(chunks.clone()).await;
+        assert!(stored.header.segment_count >= 4);
+        let on_disk = fixture.on_disk_path(&stored.path);
+        let raw = std::fs::read(&on_disk).unwrap();
+
+        // Flip a byte inside segment 3's ciphertext.
+        let mut tampered = raw.clone();
+        let segment_start = stored.header.header_size() + 3 * ON_DISK_SEGMENT_SIZE;
+        tampered[segment_start + 5] ^= 0xFF;
+        std::fs::write(&on_disk, &tampered).unwrap();
+
+        let reader = fixture.reader();
+        let entry = stored
+            .entries
+            .iter()
+            .find(|entry| {
+                let (first, last) = segment_span_for_entry(entry).unwrap();
+                (first..=last).contains(&3)
+            })
+            .expect("a chunk must cover segment 3");
+        let err = reader
+            .read_chunk_exact(&stored.path, &stored.header, entry)
+            .await
+            .expect_err("a tampered segment must fail");
         assert!(
             err.to_string().contains("authentication failed"),
-            "expected an authentication failure, got: {}",
-            err
+            "expected an authentication failure, got: {err}"
         );
 
-        // Restore the blob: the failed read must not have poisoned the
-        // cache, so the next read decodes cleanly.
-        std::fs::write(blob.on_disk_path(), &on_disk).unwrap();
-        let got = reader.get_bytes(&blob.locations[later]).await.unwrap();
-        assert_eq!(
-            got, blob.chunks[later],
-            "later chunk mismatch after restore"
-        );
-    }
-
-    #[tokio::test]
-    async fn v3_failed_fetch_keeps_already_decoded_prefix() {
-        let blob = V3Blob::build(16, 16 * 1024, 16 * 1024, 0xfeed_beef_1234_5678).await;
-        assert!(blob.header.segment_count > 4, "test needs several segments");
-        let later = blob.locations.len() - 1;
-
-        let reader = blob.reader();
-
-        // Decode the front chunk, caching the leading segments.
-        let got = reader.get_bytes(&blob.locations[0]).await.unwrap();
-        assert_eq!(got, blob.chunks[0], "front chunk mismatch");
-
-        // Make the next fetch fail before any segment is decrypted.
-        let on_disk = std::fs::read(blob.on_disk_path()).unwrap();
-        std::fs::remove_file(blob.on_disk_path()).unwrap();
+        // Restore the blob, then hand the reader a header with a different
+        // segment count: the AAD no longer matches.
+        std::fs::write(&on_disk, &raw).unwrap();
+        let mut wrong_geometry = stored.header.clone();
+        wrong_geometry.segment_count = 32;
         let err = reader
-            .get_bytes(&blob.locations[later])
+            .read_chunk_exact(&stored.path, &wrong_geometry, &stored.entries[0])
             .await
-            .expect_err("a missing blob must fail the read");
-        assert!(!err.to_string().is_empty(), "error must be descriptive");
-
-        // The decoded prefix survives: an earlier chunk still comes out
-        // of the cache without a single backend byte.
-        std::fs::write(blob.on_disk_path(), &on_disk).unwrap();
-        let baseline = blob.local.bytes_read();
-        let got = reader.get_bytes(&blob.locations[0]).await.unwrap();
-        assert_eq!(got, blob.chunks[0], "front chunk mismatch after failure");
-        assert_eq!(
-            blob.local.bytes_read(),
-            baseline,
-            "a fetch failure must not discard the cached prefix"
+            .expect_err("a replayed segment must fail");
+        assert!(
+            err.to_string().contains("authentication failed"),
+            "expected an authentication failure, got: {err}"
         );
-
-        // And the prefix is still positioned correctly for deeper reads.
-        let got = reader.get_bytes(&blob.locations[later]).await.unwrap();
-        assert_eq!(got, blob.chunks[later], "later chunk mismatch after retry");
     }
 
-    /// The 64 MiB acceptance case for v3 prefix reads.
-    ///
-    /// Writes one 64 MiB incompressible blob through the normal seal path
-    /// (128 x 512 KiB chunks, so the whole `BlobBuffer` capacity lands in a
-    /// single blob), then reads every chunk back sequentially through one
-    /// [`EncBlobReader`]. A reader that re-fetched the growing prefix would
-    /// move roughly 4.1 GiB here; the assertion is that the whole sequential
-    /// pass moves no more than the blob's ciphertext, with every chunk
-    /// compared byte for byte.
-    #[tokio::test]
-    #[ignore = "reads a 64 MiB blob; run in release with --ignored --nocapture"]
-    async fn v3_64mib_sequential_transfer() {
-        const CHUNK_LEN: usize = DEFAULT_SEGMENT_SIZE;
-        const CHUNKS: usize = 128;
-        const SEED: u64 = 0x5eed_64b1_0000_0001;
-
-        let datadir = tempdir().unwrap();
-        let local = Local::new(&datadir);
-        let backend = BackendKind::Local(local.clone());
-        let keys = test_keys();
-        let seed_for = |i: usize| SEED ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-
-        let mut idx = BlobIndex::new();
-        let mut buf = BlobBuffer::new(&backend, keys.clone());
-        let mut hashes = Vec::with_capacity(CHUNKS);
-        for i in 0..CHUNKS {
-            // Each chunk is dropped after packing; the expected bytes are
-            // regenerated from the seed during verification.
-            let chunk = pseudo_random_bytes(seed_for(i), CHUNK_LEN);
-            hashes.push(Hash::from(hash::multihash(&chunk).to_bytes()));
-            buf.add_chunk(&chunk, &mut idx).await.unwrap();
-        }
-        buf.finalize(&mut idx).await.unwrap();
-        drop(buf);
-
+    #[test]
+    fn segment_span_math() {
+        let entry = |offset: u32, len: u32| TocEntry {
+            chunk_hash: Hash::from(vec![0x1e; 34]),
+            payload_offset: offset,
+            stored_len: len,
+            raw_len: len,
+            codec: ChunkCodec::Raw.to_u8(),
+        };
+        assert_eq!(segment_span_for_entry(&entry(0, 1)).unwrap(), (0, 0));
         assert_eq!(
-            idx.count_blob_files(),
-            1,
-            "128 x {CHUNK_LEN} chunk(s) must seal into exactly one blob"
+            segment_span_for_entry(&entry(0, SEGMENT_SIZE)).unwrap(),
+            (0, 0)
         );
-        let mut paths: Vec<PathBuf> = idx.path_index.keys().cloned().collect();
-        assert_eq!(paths.len(), 1, "test needs exactly one blob path");
-        let path = paths.pop().expect("checked for one blob path");
-
-        let whole = local.read_data(&path).await.unwrap();
         assert_eq!(
-            format::peek_version(&whole),
-            Some(format::FORMAT_VERSION_V3),
-            "the seal path must produce a v3 blob"
+            segment_span_for_entry(&entry(0, SEGMENT_SIZE + 1)).unwrap(),
+            (0, 1)
         );
-        let whole_blob_len = whole.len() as u64;
-        drop(whole);
-        assert!(
-            whole_blob_len >= 64 * 1024 * 1024,
-            "test needs at least a 64 MiB ciphertext, got {} bytes",
-            whole_blob_len
+        assert_eq!(
+            segment_span_for_entry(&entry(SEGMENT_SIZE - 1, 2)).unwrap(),
+            (0, 1)
         );
-
-        let baseline = local.bytes_read();
-        let reader = EncBlobReader::new(keys.clone(), backend.clone());
-        let started = std::time::Instant::now();
-        for (i, chunk_hash) in hashes.iter().enumerate() {
-            let expected = pseudo_random_bytes(seed_for(i), CHUNK_LEN);
-            let location = idx.get_block_location_ref(chunk_hash).unwrap();
-            let got = reader.get_bytes(&location).await.unwrap();
-            assert_eq!(got, expected, "chunk {} round-trip mismatch", i);
-        }
-        let elapsed = started.elapsed();
-        let fetched = local.bytes_read() - baseline;
-
-        println!(
-            "v3 64 MiB sequential transfer: ciphertext={} bytes, fetched={} bytes, \
-             ratio={:.4}x, chunks={}, elapsed={:?}",
-            whole_blob_len,
-            fetched,
-            fetched as f64 / whole_blob_len as f64,
-            CHUNKS,
-            elapsed,
+        assert_eq!(
+            segment_span_for_entry(&entry(15 * SEGMENT_SIZE, 1)).unwrap(),
+            (15, 15)
         );
-
-        assert!(fetched > 0, "sequential read fetched nothing");
-        assert!(
-            fetched <= whole_blob_len,
-            "sequential read fetched {} bytes for a {} byte blob: the prefix was re-fetched",
-            fetched,
-            whole_blob_len
-        );
+        assert!(segment_span_for_entry(&entry(0, 0)).is_err());
     }
 }

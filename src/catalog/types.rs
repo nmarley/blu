@@ -10,53 +10,45 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::blob::format::{BlobHeader, TocEntry};
 use crate::block::{BlockRef, FileRef, PlainIndex, CURRENT_INDEX_VERSION};
 use crate::compression::{compress, decompress};
 use crate::error::BluError;
 use crate::hash::Hash;
-use crate::io::{gen_std_enc_serde, Position};
+use crate::io::gen_std_enc_serde;
 use crate::tag::TagIndex;
 
 /// the default on-disk filename for the blob index
 pub const BLOB_INDEX_FILENAME: &str = "blob_index.dat";
 
-/// BlobBlockLocation is a path to a blob file and a position (offset/size)
+/// BlobBlockLocation is a path to a blob file plus one chunk's extent and
+/// framing inside that blob's decrypted payload.
 #[derive(Debug, PartialEq, Serialize, Deserialize, Clone, Eq)]
 pub struct BlobBlockLocation {
     pub(crate) path: PathBuf,
-    // TODO: not pub
-    /// Blah blah make this private again
-    pub position: Position,
-    /// The compressed-stream offset where this chunk's bytes end,
-    /// used by the v3 segmented reader to compute which segment prefix
-    /// to fetch. `None` means the chunk lives in a v2 blob (whole-blob
-    /// fetch, no prefix optimization).
-    #[serde(default)]
-    pub compressed_end: Option<u64>,
+    /// Offset of the stored chunk payload within the decrypted blob payload.
+    pub payload_offset: u32,
+    /// Stored payload length: raw bytes, or one complete zstd frame.
+    pub stored_len: u32,
+    /// Decompressed plaintext length.
+    pub raw_len: u32,
+    /// Chunk codec byte: `0x00` raw, `0x01` zstd.
+    pub codec: u8,
 }
 
 impl BlobBlockLocation {
-    /// Create a new BlobBlockLocation with the given blob path and
-    /// position within the decompressed blob.
-    pub fn new(path: PathBuf, position: Position) -> Self {
+    /// Create a location from a blob path and the ToC entry it carries.
+    pub fn new(path: PathBuf, entry: &TocEntry) -> Self {
         Self {
             path,
-            position,
-            compressed_end: None,
-        }
-    }
-
-    /// Create a new BlobBlockLocation with a compressed-end offset,
-    /// used by the v3 segmented write path.
-    pub fn new_v3(path: PathBuf, position: Position, compressed_end: u64) -> Self {
-        Self {
-            path,
-            position,
-            compressed_end: Some(compressed_end),
+            payload_offset: entry.payload_offset,
+            stored_len: entry.stored_len,
+            raw_len: entry.raw_len,
+            codec: entry.codec,
         }
     }
 
@@ -64,15 +56,26 @@ impl BlobBlockLocation {
     pub fn blob_path(&self) -> &PathBuf {
         &self.path
     }
+
+    /// Rebuild the ToC entry this location describes for `chunk_hash`.
+    pub fn to_toc_entry(&self, chunk_hash: Hash) -> TocEntry {
+        TocEntry {
+            chunk_hash,
+            payload_offset: self.payload_offset,
+            stored_len: self.stored_len,
+            raw_len: self.raw_len,
+            codec: self.codec,
+        }
+    }
 }
 
 // NOTE: path should not have .blu or .blu/data in it
 // BlobBlockLocation {
 //     path: "./.blu/data/9/93c/93c98/93c982e79bcd6d4b32c24af6c4b88c9f9483ab88363a7bd2ae5a1b6da83af1c9163696d946de18ee10510563d3d42e20c52d5b78044a08929ecd2d756d8816d0",
-//     position: Position {
-//         offset: 524288,
-//         size: 524288,
-//     },
+//     payload_offset: 524288,
+//     stored_len: 524288,
+//     raw_len: 1048576,
+//     codec: 1,
 // }
 
 /// BlobIndex maps the unencrypted chunk hashes to the encrypted blob files and positions within.
@@ -103,6 +106,12 @@ pub struct BlobIndex {
     /// only removed once a peer demonstrably still needs it.
     #[serde(default)]
     pub retired_blobs: HashSet<PathBuf>,
+    /// Blob path => the blob's plaintext header (`kek_version`,
+    /// `wrapped_dek`, geometry). Mirrors the object header so a chunk read
+    /// goes straight from catalog metadata to a segment range GET, with no
+    /// byte-0 probe and no extra round trip.
+    #[serde(default)]
+    pub blob_headers: HashMap<PathBuf, BlobHeader>,
 }
 
 impl BlobIndex {
@@ -114,6 +123,7 @@ impl BlobIndex {
             paths_to_delete: HashSet::new(),
             paths_to_repack: HashSet::new(),
             retired_blobs: HashSet::new(),
+            blob_headers: HashMap::new(),
         }
     }
 
@@ -165,6 +175,7 @@ impl BlobIndex {
             // the durable retirement that is pushed with the catalog.
             self.paths_to_delete.insert(blob_path.clone());
             self.retired_blobs.insert(blob_path.clone());
+            self.blob_headers.remove(&blob_path);
             // No longer a repack candidate since it will be deleted.
             self.paths_to_repack.remove(&blob_path);
         } else {
@@ -172,6 +183,17 @@ impl BlobIndex {
             self.paths_to_repack.insert(blob_path);
         }
         Ok(())
+    }
+
+    /// Record a blob's plaintext header so catalog-only reads need no
+    /// byte-0 probe.
+    pub fn set_blob_header(&mut self, blob_path: PathBuf, header: BlobHeader) {
+        self.blob_headers.insert(blob_path, header);
+    }
+
+    /// Look up a blob's mirrored header.
+    pub fn get_blob_header(&self, blob_path: &Path) -> Option<&BlobHeader> {
+        self.blob_headers.get(blob_path)
     }
 
     /// Return whether the block is in the blob index or not.
@@ -351,6 +373,10 @@ pub fn merge_tag_index(local: &TagIndex, remote: &TagIndex) -> TagIndex {
 /// retired. That stops a peer that still lists a deleted chunk from
 /// resurrecting it on the next push.
 ///
+/// `blob_headers` follows the surviving live blobs only: a header is taken
+/// from either side for a path that still has chunks, and dropped for any
+/// retired or dead path.
+///
 /// `paths_to_delete` / `paths_to_repack` are unioned, then scrubbed so a
 /// path that still has live chunks is not marked for deletion and a
 /// retired path is not queued for repacking.
@@ -376,6 +402,14 @@ pub fn merge_blob_index(local: &BlobIndex, remote: &BlobIndex) -> BlobIndex {
     }
 
     out.retired_blobs = retired;
+
+    for (path, header) in &remote.blob_headers {
+        out.blob_headers
+            .entry(path.clone())
+            .or_insert_with(|| header.clone());
+    }
+    out.blob_headers
+        .retain(|path, _| !out.retired_blobs.contains(path) && out.path_index.contains_key(path));
 
     out.paths_to_delete
         .extend(remote.paths_to_delete.iter().cloned());
@@ -433,6 +467,13 @@ pub fn reconcile_peer_live_blobs(
             merged_blob.retired_blobs.remove(path);
             merged_blob.paths_to_delete.remove(path);
             merged_blob.paths_to_repack.remove(path);
+            // The un-retired blob needs its header back, or a catalog-only
+            // read has no geometry for it.
+            if let Some(header) = remote_blob.blob_headers.get(path) {
+                merged_blob
+                    .blob_headers
+                    .insert(path.clone(), header.clone());
+            }
             restored_paths.insert(path.clone());
         }
     }
@@ -486,65 +527,60 @@ mod test {
     use crate::blob::BlobBuffer;
     use crate::block::ChunkMeta;
     use crate::hash;
+    use crate::io::Position;
     use crate::storage::{BackendKind, Local};
 
     #[test]
-    fn blob_block_location_v2_cbor_back_compat() {
-        // Simulate deserializing a v2-era BlobBlockLocation that has no
-        // compressed_end field. The #[serde(default)] on compressed_end
-        // must make this load as None.
-        let v2_cbor: Vec<u8> = {
-            // Manually construct CBOR for a map with two fields: path
-            // and position. Using ciborium to serialize a two-field
-            // struct that matches the old layout.
-            #[derive(serde::Serialize)]
-            struct OldLocation {
-                path: PathBuf,
-                position: Position,
-            }
-            let old = OldLocation {
-                path: PathBuf::from("d/dd4/dd4ce/dd4ce38e"),
-                position: Position {
-                    offset: 0,
-                    size: 4096,
-                },
-            };
-            let mut buf = Vec::new();
-            ciborium::into_writer(&old, &mut buf).unwrap();
-            buf
+    fn blob_block_location_round_trips() {
+        let entry = TocEntry {
+            chunk_hash: Hash::from(
+                "1e20f318b25054669ac121aa0f51da7fae3415bc46ec1f80b6ccf7c60d1aaa62ea02",
+            ),
+            payload_offset: 524_288,
+            stored_len: 400_000,
+            raw_len: 524_288,
+            codec: 1,
         };
-
-        let loc: BlobBlockLocation = ciborium::from_reader(&v2_cbor[..]).unwrap();
-        assert_eq!(loc.blob_path(), &PathBuf::from("d/dd4/dd4ce/dd4ce38e"));
-        assert_eq!(loc.position.offset, 0);
-        assert_eq!(loc.position.size, 4096);
-        assert_eq!(loc.compressed_end, None);
-    }
-
-    #[test]
-    fn blob_block_location_v3_round_trip() {
-        let loc = BlobBlockLocation::new_v3(
-            PathBuf::from("d/dd4/dd4ce/dd4ce38e"),
-            Position {
-                offset: 524288,
-                size: 524288,
-            },
-            1_000_000,
-        );
+        let loc = BlobBlockLocation::new(PathBuf::from("d/dd4/dd4ce/dd4ce38e"), &entry);
 
         let mut buf = Vec::new();
         ciborium::into_writer(&loc, &mut buf).unwrap();
         let loc2: BlobBlockLocation = ciborium::from_reader(&buf[..]).unwrap();
 
         assert_eq!(loc, loc2);
-        assert_eq!(loc2.compressed_end, Some(1_000_000));
+        assert_eq!(loc2.blob_path(), &PathBuf::from("d/dd4/dd4ce/dd4ce38e"));
+        assert_eq!(loc2.to_toc_entry(entry.chunk_hash.clone()), entry);
     }
 
     #[test]
-    fn blob_index_v3_cbor_back_compat() {
-        // A blob index written before `paths_to_repack` and
-        // `retired_blobs` existed must still load: #[serde(default)] on
-        // both fields has to reconstruct them as empty sets.
+    fn blob_index_round_trips_with_headers() {
+        let blob_path = PathBuf::from("d/dd4/dd4ce/dd4ce38e");
+        let chunk =
+            Hash::from("1e20f318b25054669ac121aa0f51da7fae3415bc46ec1f80b6ccf7c60d1aaa62ea02");
+        let entry = TocEntry {
+            chunk_hash: chunk.clone(),
+            payload_offset: 0,
+            stored_len: 4096,
+            raw_len: 4096,
+            codec: 0,
+        };
+
+        let mut idx = BlobIndex::new();
+        idx.add_chunk_location(&chunk, &BlobBlockLocation::new(blob_path.clone(), &entry));
+        idx.set_blob_header(blob_path.clone(), test_header());
+
+        let mut buf = Vec::new();
+        ciborium::into_writer(&idx, &mut buf).unwrap();
+        let idx2: BlobIndex = ciborium::from_reader(&buf[..]).unwrap();
+
+        assert_eq!(idx2.count_chunks_indexed(), 1);
+        assert_eq!(idx2.get_blob_header(&blob_path), Some(&test_header()));
+    }
+
+    #[test]
+    fn blob_index_loads_without_a_header_map() {
+        // A catalog written before `blob_headers` existed must still load:
+        // #[serde(default)] reconstructs it empty rather than failing.
         #[derive(serde::Serialize)]
         struct LegacyBlobIndex {
             map: HashMap<Hash, BlobBlockLocation>,
@@ -555,14 +591,14 @@ mod test {
         let chunk =
             Hash::from("1e20f318b25054669ac121aa0f51da7fae3415bc46ec1f80b6ccf7c60d1aaa62ea02");
         let blob_path = PathBuf::from("d/dd4/dd4ce/dd4ce38e");
-        let location = BlobBlockLocation::new_v3(
-            blob_path.clone(),
-            Position {
-                offset: 0,
-                size: 4096,
-            },
-            4096,
-        );
+        let entry = TocEntry {
+            chunk_hash: chunk.clone(),
+            payload_offset: 0,
+            stored_len: 4096,
+            raw_len: 4096,
+            codec: 0,
+        };
+        let location = BlobBlockLocation::new(blob_path.clone(), &entry);
 
         let mut map = HashMap::new();
         map.insert(chunk.clone(), location);
@@ -586,6 +622,16 @@ mod test {
         assert_eq!(idx.paths_to_delete, paths_to_delete);
         assert!(idx.paths_to_repack.is_empty());
         assert!(idx.retired_blobs.is_empty());
+        assert!(idx.blob_headers.is_empty());
+    }
+
+    fn test_header() -> BlobHeader {
+        BlobHeader {
+            kek_version: 0,
+            wrapped_dek: vec![0xAA; 60],
+            segment_size: crate::blob::format::SEGMENT_SIZE,
+            segment_count: 16,
+        }
     }
 
     #[tokio::test]
@@ -623,6 +669,10 @@ mod test {
         assert_eq!(idx.paths_to_delete.len(), 1);
         // Fully-dead blob must NOT be in repack set
         assert!(idx.paths_to_repack.is_empty());
+        assert!(
+            idx.blob_headers.is_empty(),
+            "a retired blob's header must not survive"
+        );
     }
 
     #[tokio::test]
@@ -825,7 +875,16 @@ mod test {
     }
 
     fn loc(path: &str, offset: usize) -> BlobBlockLocation {
-        BlobBlockLocation::new(PathBuf::from(path), Position { offset, size: 16 })
+        let entry = TocEntry {
+            chunk_hash: Hash::from(
+                hash::multihash(format!("{path}:{offset}").as_bytes()).to_bytes(),
+            ),
+            payload_offset: offset as u32,
+            stored_len: 16,
+            raw_len: 16,
+            codec: 0,
+        };
+        BlobBlockLocation::new(PathBuf::from(path), &entry)
     }
 
     #[test]
@@ -1025,7 +1084,7 @@ mod test {
         let merged = merge_blob_index(&local, &remote);
         let loc = merged.get_block_location_ref(&chunk).unwrap();
         assert_eq!(loc.blob_path(), &PathBuf::from("local-blob"));
-        assert_eq!(loc.position.offset, 0);
+        assert_eq!(loc.payload_offset, 0);
     }
 
     #[test]
@@ -1168,6 +1227,53 @@ mod test {
             "a remotely retired blob must not be resurrected"
         );
         assert!(merged.retired_blobs.contains(Path::new("blob-b")));
+    }
+
+    #[test]
+    fn merge_blob_index_carries_headers_for_live_blobs_only() {
+        let mut local = BlobIndex::new();
+        local.add_chunk_location(&h("c1"), &loc("blob-a", 0));
+        local.set_blob_header(PathBuf::from("blob-a"), test_header());
+
+        let mut remote = BlobIndex::new();
+        remote.add_chunk_location(&h("c2"), &loc("blob-b", 0));
+        remote.set_blob_header(PathBuf::from("blob-b"), test_header());
+        remote.set_blob_header(PathBuf::from("blob-retired"), test_header());
+        remote.retired_blobs.insert(PathBuf::from("blob-retired"));
+
+        let merged = merge_blob_index(&local, &remote);
+        assert_eq!(
+            merged.get_blob_header(Path::new("blob-a")),
+            Some(&test_header())
+        );
+        assert_eq!(
+            merged.get_blob_header(Path::new("blob-b")),
+            Some(&test_header())
+        );
+        assert_eq!(merged.get_blob_header(Path::new("blob-retired")), None);
+    }
+
+    #[test]
+    fn reconcile_restores_the_header_of_an_un_retired_blob() {
+        let plain = plain_with(vec![file_ref("c", &["peer.txt"])], 100, 200);
+        let chunk = h("c");
+
+        let mut local_blob = BlobIndex::new();
+        local_blob.retired_blobs.insert(PathBuf::from("blob-b"));
+
+        let mut remote_blob = BlobIndex::new();
+        remote_blob.add_chunk_location(&chunk, &loc("blob-b", 0));
+        remote_blob.set_blob_header(PathBuf::from("blob-b"), test_header());
+
+        let mut merged = merge_blob_index(&local_blob, &remote_blob);
+        assert_eq!(merged.get_blob_header(Path::new("blob-b")), None);
+
+        reconcile_peer_live_blobs(&plain, &mut merged, &local_blob, &remote_blob);
+        assert_eq!(
+            merged.get_blob_header(Path::new("blob-b")),
+            Some(&test_header()),
+            "an un-retired blob needs its header back"
+        );
     }
 
     fn basenames(index: &PlainIndex) -> HashSet<String> {

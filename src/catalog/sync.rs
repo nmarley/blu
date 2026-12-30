@@ -16,7 +16,7 @@
 
 use chrono::NaiveDateTime;
 
-use crate::blob::{EncBlobReader, BLOB_CACHE_CAPACITY};
+use crate::blob::{EncBlobReader, SEGMENT_CACHE_BYTES};
 use crate::catalog::store::RedbStore;
 use crate::config::Config;
 use crate::dek_provider::DekProvider;
@@ -43,13 +43,13 @@ use crate::storage::BackendKind;
 /// index format), and an `EncBlobReader` owning its own cloned keys
 /// and backend for serving chunk data.
 ///
-/// `cache_blobs` overrides the default decrypted-blob LRU cache size
-/// (`BLOB_CACHE_CAPACITY`); `None` uses the default.
+/// `cache_bytes` overrides the default decrypted-segment cache budget
+/// ([`SEGMENT_CACHE_BYTES`]); `None` uses the default.
 pub async fn sync_from_backend(
     cfg: Config,
     keys: DekProvider,
     backend: BackendKind,
-    cache_blobs: Option<usize>,
+    cache_bytes: Option<usize>,
 ) -> Result<
     (
         Config,
@@ -89,8 +89,11 @@ pub async fn sync_from_backend(
 
     // The blob reader needs its own key/backend handles for the read
     // path. Clone before moving the originals back out to the caller.
-    let blob_cap = cache_blobs.unwrap_or(BLOB_CACHE_CAPACITY);
-    let blob_reader = EncBlobReader::with_capacity(keys.clone(), backend.clone(), blob_cap);
+    let blob_reader = EncBlobReader::with_cache_bytes(
+        keys.clone(),
+        backend.clone(),
+        cache_bytes.unwrap_or(SEGMENT_CACHE_BYTES),
+    );
 
     Ok((cfg, keys, backend, store, updated_at, blob_reader))
 }

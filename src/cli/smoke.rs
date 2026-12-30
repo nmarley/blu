@@ -207,7 +207,15 @@ async fn restore_file_bytes(
     let mut out = Vec::with_capacity(fileref.total_size() as usize);
     for cm in &fileref.chunkmetas {
         let location = blob.get_block_location_ref(&cm.hash).unwrap();
-        let chunk = reader.get_bytes(&location).await.unwrap();
+        let header = blob
+            .get_blob_header(location.blob_path())
+            .expect("every live blob must have a catalog header")
+            .clone();
+        let entry = location.to_toc_entry(cm.hash.clone());
+        let chunk = reader
+            .read_chunk_windowed(location.blob_path(), &header, &entry)
+            .await
+            .unwrap();
         assert_eq!(chunk.len(), cm.size);
         let actual = crate::hash::Hash::from(crate::hash::multihash(&chunk).to_bytes());
         assert_eq!(actual, cm.hash, "restored chunk hash mismatch");

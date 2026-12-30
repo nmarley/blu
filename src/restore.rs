@@ -32,6 +32,7 @@ pub use writer::execute_restore;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::blob::{BlobHeader, TocEntry};
 use crate::block::ChunkMeta;
 use crate::error::BluError;
 use crate::hash::Hash;
@@ -196,12 +197,8 @@ struct ChunkWriteTarget {
     file_idx: usize,
     /// Byte offset within the destination file.
     file_offset: u64,
-    /// Byte offset of the chunk inside the decrypted blob.
-    blob_offset: usize,
-    /// Chunk length in bytes.
-    size: usize,
-    /// Compressed-stream end recorded for this chunk, when the blob is v3.
-    compressed_end: Option<u64>,
+    /// ToC entry locating and framing the chunk inside its blob.
+    toc_entry: TocEntry,
     /// Catalog metadata used to verify the bytes before writing.
     chunk_meta: ChunkMeta,
 }
@@ -213,11 +210,17 @@ struct BlobWork {
     blob_hash: Hash,
     /// Backend path of the encrypted blob.
     blob_path: PathBuf,
+    /// The blob's geometry and wrapped DEK, mirrored in the catalog.
+    header: BlobHeader,
     /// Writes this blob feeds, sorted by file then offset.
     targets: Vec<ChunkWriteTarget>,
-    /// Compressed-stream end to fetch instead of the whole blob, when a
-    /// single range read can satisfy every target.
-    prefix_compressed_end: Option<u64>,
+    /// Contiguous segment spans the targets need, in ascending order.
+    ///
+    /// Spans merge when the next interval starts at most one *unrequested*
+    /// segment past the current span's end (`next.first <= current.last + 2`),
+    /// so a gap of one skipped segment stays in the same read while a gap of
+    /// two or more segments splits it.
+    spans: Vec<(u32, u32)>,
 }
 
 /// A restore decided but not yet executed.

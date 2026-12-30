@@ -15,7 +15,11 @@ use crate::thaw::{
 /// Max indexed blobs a bare `blu thaw --status` will HEAD without an
 /// explicit selection. Larger indexes need `--all --status` (explicit
 /// opt-in to the full scan) or a narrowed `--path` / `--file-hashes`.
-const FULL_STATUS_SCAN_LIMIT: usize = 5_000;
+///
+/// The value is four times the pre-v4 limit because blobs shrank from
+/// roughly 64 MiB to exactly 16 MiB of payload, so the same data now means
+/// about four times as many objects.
+const FULL_STATUS_SCAN_LIMIT: usize = 20_000;
 
 /// Initiate or report archive restores for blobs needed by a catalog selection.
 pub async fn thaw(args: ThawArgs) -> Result<(), BluError> {
@@ -190,4 +194,16 @@ fn finalize_status(plan: &thaw::ColdPlan) -> Result<(), BluError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::FULL_STATUS_SCAN_LIMIT;
+
+    #[test]
+    fn full_status_scan_limit_is_twenty_thousand() {
+        // Pinned: 16 MiB blobs mean four times as many objects as the old
+        // 64 MiB pack, so the bare `--status` HEAD budget scales with them.
+        assert_eq!(FULL_STATUS_SCAN_LIMIT, 20_000);
+    }
 }

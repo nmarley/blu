@@ -91,7 +91,16 @@ pub async fn run() -> Result<(), BluError> {
         clapargs::Action::Backup(a) => cli::backup(a).await,
         clapargs::Action::Tagger(a) => cli::tagger(a).await,
         clapargs::Action::WriteIndex(a) => cli::write_index(a),
-        clapargs::Action::Serve(a) => blu::serve::serve(a.bind, a.cache_blobs).await,
+        clapargs::Action::Serve(a) => {
+            // `--cache-mib` is a byte budget for decrypted segments. `None`
+            // leaves the reader's 64 MiB default; anything above the
+            // daemon's cap is clamped so RSS stays bounded.
+            let cache_bytes = a.cache_mib.map(|mib| {
+                mib.saturating_mul(1024 * 1024)
+                    .min(blu::blob::MAX_SEGMENT_CACHE_BYTES)
+            });
+            blu::serve::serve(a.bind, cache_bytes).await
+        }
         // These are dispatched above, before basedir resolution
         clapargs::Action::Agent(_)
         | clapargs::Action::AgentDaemon
@@ -269,7 +278,7 @@ mod test {
     fn serve_action() -> clapargs::Action {
         clapargs::Action::Serve(clapargs::ServeArgs {
             bind: None,
-            cache_blobs: None,
+            cache_mib: None,
         })
     }
 

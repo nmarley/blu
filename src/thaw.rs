@@ -652,7 +652,6 @@ mod test {
     use crate::block::{ChunkMeta, FileRef, PlainIndex};
     use crate::catalog::BlobBlockLocation;
     use crate::hash::multihash;
-    use crate::io::Position;
     use crate::storage::Local;
     use tempfile::tempdir;
 
@@ -687,7 +686,16 @@ mod test {
         for (chunk_label, blob_label) in chunks_to_blobs {
             let chunk_hash = hash_of(chunk_label);
             let path = blob_path_for(blob_label);
-            let loc = BlobBlockLocation::new(path, Position { offset: 0, size: 4 });
+            let loc = BlobBlockLocation::new(
+                path,
+                &crate::blob::TocEntry {
+                    chunk_hash: chunk_hash.clone(),
+                    payload_offset: 0,
+                    stored_len: 4,
+                    raw_len: 4,
+                    codec: 0,
+                },
+            );
             idx.add_chunk_location(&chunk_hash, &loc);
         }
         idx

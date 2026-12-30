@@ -1,12 +1,17 @@
 //! Blob repacking and rewriting: live chunks are read out of partially
-//! dead or outdated blobs and written into fresh v3 blobs, after which the
-//! replaced files may be deleted.
+//! dead blobs and written into fresh v4 blobs, after which the replaced
+//! files may be deleted.
+//!
+//! Reads go through [`EncBlobReader::read_chunk_exact`], so a rewrite
+//! fetches only the segments each live chunk occupies, not whole blobs.
+//! Every rewrite emits the current format by construction.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use super::format::{BlobHeader, TocEntry};
 use super::{BlobBuffer, EncBlobReader};
-use crate::catalog::{BlobBlockLocation, BlobIndex};
+use crate::catalog::BlobIndex;
 use crate::dek_provider::DekProvider;
 use crate::error::BluError;
 use crate::hash::Hash;
@@ -33,9 +38,10 @@ pub struct RepackResult {
 /// For each candidate blob, the live chunks are read from the backend and
 /// written into a fresh `BlobBuffer` (re-compressed, re-encrypted with a
 /// new DEK). The `BlobIndex` is updated in place: map entries are
-/// overwritten with new locations and stale `path_index` entries are
-/// removed. The replaced blob files are returned rather than deleted; see
-/// [`RepackResult`] for the required delete ordering.
+/// overwritten with new locations and stale `path_index` and
+/// `blob_headers` entries are removed. The replaced blob files are returned
+/// rather than deleted; see [`RepackResult`] for the required delete
+/// ordering.
 pub async fn repack_blobs(
     idx: &mut BlobIndex,
     backend: &BackendKind,
@@ -48,14 +54,9 @@ pub async fn repack_blobs(
 /// Rewrite a set of blobs by reading their live chunks and repacking
 /// them into fresh `BlobBuffer` output.
 ///
-/// This is the shared machinery behind both [`repack_blobs`] (which
-/// passes partially-dead blobs) and `blu defrag-blobs --upgrade-format`
-/// (which passes v2 blobs to be re-emitted as v3). Because the writer
-/// always emits the current format (v3), rewriting is format-agnostic:
-/// the caller only chooses which blobs to feed in.
-///
-/// The `BlobIndex` is updated in place: map entries are overwritten
-/// with new locations and stale `path_index` entries are removed.
+/// The `BlobIndex` is updated in place: map entries are overwritten with
+/// new locations and stale `path_index` and `blob_headers` entries are
+/// removed.
 ///
 /// Nothing is deleted here. The returned [`RepackResult::old_blobs`] must
 /// only be passed to [`delete_old_blobs`] after the updated catalog has
@@ -74,32 +75,62 @@ pub async fn rewrite_blobs(
         });
     }
 
-    // Collect chunk hashes and their locations upfront so we avoid
-    // borrow conflicts when mutating idx through BlobBuffer later.
-    let mut chunks_to_move: Vec<(Hash, BlobBlockLocation)> = Vec::new();
+    let reader = EncBlobReader::new(keys.clone(), backend.clone());
+
+    // Resolve each candidate's geometry: the catalog mirror when it is
+    // there, otherwise a header recovery straight from the object.
+    let mut headers: HashMap<PathBuf, BlobHeader> = HashMap::new();
     for blob_path in &candidates {
-        if let Some(chunk_hashes) = idx.path_index.get(blob_path) {
-            for chunk_hash in chunk_hashes.iter() {
-                if let Some(location) = idx.map.get(chunk_hash) {
-                    chunks_to_move.push((chunk_hash.clone(), location.clone()));
-                }
-            }
+        if !idx.path_index.contains_key(blob_path) {
+            continue;
         }
+        let header = match idx.get_blob_header(blob_path) {
+            Some(header) => header.clone(),
+            None => {
+                let (header, _toc) = reader.recover_header_and_toc(blob_path).await?;
+                idx.set_blob_header(blob_path.clone(), header.clone());
+                header
+            }
+        };
+        headers.insert(blob_path.clone(), header);
     }
 
-    // Read all live chunk data from the old blobs.
-    let reader = EncBlobReader::new(keys.clone(), backend.clone());
+    // Collect the live chunks and their locations upfront, so mutating
+    // `idx` through `BlobBuffer` later never fights a borrow.
+    let mut chunks_to_move: Vec<(Hash, PathBuf, TocEntry)> = Vec::new();
+    for blob_path in &candidates {
+        let Some(chunk_hashes) = idx.path_index.get(blob_path) else {
+            continue;
+        };
+        let header = headers
+            .get(blob_path)
+            .expect("a live candidate always has a resolved header");
+        for chunk_hash in chunk_hashes.iter() {
+            let Some(location) = idx.map.get(chunk_hash) else {
+                continue;
+            };
+            let entry = location.to_toc_entry(chunk_hash.clone());
+            crate::blob::format::validate_toc_entry(&entry, header.payload_size())?;
+            chunks_to_move.push((chunk_hash.clone(), blob_path.clone(), entry));
+        }
+    }
+    chunks_to_move.sort_by_key(|(_, _, entry)| entry.payload_offset);
+
+    // Read every live chunk with the minimum possible fetch.
     let mut chunk_data: Vec<Vec<u8>> = Vec::with_capacity(chunks_to_move.len());
-    for (_hash, location) in &chunks_to_move {
-        let data = reader.get_bytes(location).await?;
-        chunk_data.push(data);
+    for (_hash, blob_path, entry) in &chunks_to_move {
+        let header = headers
+            .get(blob_path)
+            .expect("chunk belongs to a resolved candidate");
+        chunk_data.push(reader.read_chunk_exact(blob_path, header, entry).await?);
     }
     drop(reader);
 
-    // Remove stale path_index entries for the old blobs. Map entries
-    // will be overwritten by add_chunk_location inside BlobBuffer.
+    // Remove stale path_index and header rows for the old blobs. Map
+    // entries are overwritten by add_chunk_location inside BlobBuffer.
     for blob_path in &candidates {
         idx.path_index.remove(blob_path);
+        idx.blob_headers.remove(blob_path);
     }
 
     // Write live chunks into fresh blobs.
@@ -112,8 +143,8 @@ pub async fn rewrite_blobs(
 
     // Schedule the replaced blob paths for deletion, filtered so a path
     // that is once again live (defense in depth) is never removed. The
-    // retirement is recorded on the index so it travels with the
-    // catalog push and survives a merge that still lists the old blob.
+    // retirement is recorded on the index so it travels with the catalog
+    // push and survives a merge that still lists the old blob.
     let blobs_repacked = candidates.len();
     let mut old_blobs: Vec<PathBuf> = candidates
         .into_iter()
@@ -122,6 +153,7 @@ pub async fn rewrite_blobs(
     old_blobs.sort();
     for path in &old_blobs {
         idx.retired_blobs.insert(path.clone());
+        idx.blob_headers.remove(path);
     }
 
     Ok(RepackResult {
@@ -153,18 +185,23 @@ pub async fn delete_old_blobs(
     (deleted, errors)
 }
 
+/// Convenience for tests and callers that only need the location of a
+/// freshly written chunk.
+#[cfg(test)]
+fn location_of(idx: &BlobIndex, hash: &Hash) -> crate::catalog::BlobBlockLocation {
+    idx.get_block_location_ref(hash)
+        .expect("chunk must be indexed")
+}
+
 #[cfg(test)]
 mod test {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::blob::format;
     use crate::blob::test_support::{
         temp_local_backend, test_blobbuf, test_keys, CHUNK1, CHUNK2, CHUNK3,
     };
     use crate::hash;
-    use crate::io::Position;
-    use crate::storage;
     use crate::storage::{BackendKind, Local};
 
     #[tokio::test]
@@ -195,6 +232,7 @@ mod test {
             .blob_path()
             .clone();
         assert!(backend.exists(&original_blob_path).await.unwrap());
+        assert!(idx.get_blob_header(&original_blob_path).is_some());
 
         // Delete one chunk (partial), triggering repack candidacy
         idx.delete_chunk(&Hash::from(CHUNK1)).unwrap();
@@ -216,6 +254,9 @@ mod test {
         assert!(idx.has_chunk(&Hash::from(CHUNK3)));
         assert!(!idx.has_chunk(&Hash::from(CHUNK1)));
 
+        // The replaced blob no longer carries a header row.
+        assert!(idx.get_blob_header(&original_blob_path).is_none());
+
         // New blob path differs from the original and is never scheduled
         // for deletion.
         let new_blob_path = idx
@@ -225,6 +266,7 @@ mod test {
             .clone();
         assert_ne!(new_blob_path, original_blob_path);
         assert!(backend.exists(&new_blob_path).await.unwrap());
+        assert!(idx.get_blob_header(&new_blob_path).is_some());
         assert!(!result.old_blobs.contains(&new_blob_path));
 
         // paths_to_repack is empty after repack
@@ -284,89 +326,65 @@ mod test {
         idx.delete_chunk(&Hash::from(CHUNK1)).unwrap();
         repack_blobs(&mut idx, &backend, &keys).await.unwrap();
 
-        // Read back surviving chunks through EncBlobReader
+        // Read back surviving chunks through EncBlobReader.
         let reader = EncBlobReader::new(keys.clone(), backend.clone());
-        let loc2 = idx.get_block_location_ref(&Hash::from(CHUNK2)).unwrap();
-        let read2 = reader.get_bytes(&loc2).await.unwrap();
-        assert_eq!(read2, chunk2_data.as_slice());
-
-        let loc3 = idx.get_block_location_ref(&Hash::from(CHUNK3)).unwrap();
-        let read3 = reader.get_bytes(&loc3).await.unwrap();
-        assert_eq!(read3, chunk3_data.as_slice());
+        for (hash, expected) in [
+            (Hash::from(CHUNK2), chunk2_data),
+            (Hash::from(CHUNK3), chunk3_data),
+        ] {
+            let location = location_of(&idx, &hash);
+            let header = idx.get_blob_header(location.blob_path()).unwrap();
+            let entry = location.to_toc_entry(hash.clone());
+            let read = reader
+                .read_chunk_exact(location.blob_path(), header, &entry)
+                .await
+                .unwrap();
+            assert_eq!(read, expected);
+        }
     }
 
     #[tokio::test]
-    async fn rewrite_blobs_upgrades_v2_to_v3() {
-        use crate::compression::compress;
-        use crate::dek_provider::encrypt_envelope;
-        use crate::v2format::FileType;
-
+    async fn rewrite_blobs_recovers_a_missing_catalog_header() {
         let datadir = tempdir().unwrap();
         let backend = BackendKind::Local(Local::new(&datadir));
         let keys = test_keys();
 
-        // Manually write a v2 blob holding a single chunk and index it
-        // with compressed_end = None (the v2 marker).
-        let payload = b"legacy v2 payload awaiting upgrade to segmented v3".to_vec();
-        let compressed = compress(&payload).unwrap();
-        let encrypted = encrypt_envelope(&compressed, FileType::Blob, &keys).unwrap();
-        assert_eq!(format::peek_version(&encrypted), Some(2));
-
-        let blob_hash = Hash::from(hash::multihash(&encrypted).to_bytes());
-        backend.write_data(&blob_hash, encrypted).await.unwrap();
-        let v2_path = storage::path_for(&blob_hash).unwrap();
-
-        let chunk_hash = Hash::from(hash::multihash(&payload).to_bytes());
         let mut idx = BlobIndex::new();
-        idx.add_chunk_location(
-            &chunk_hash,
-            &BlobBlockLocation::new(
-                v2_path.clone(),
-                Position {
-                    offset: 0,
-                    size: payload.len(),
-                },
-            ),
-        );
+        let mut blob_buf = BlobBuffer::new(&backend, keys.clone());
+        for chunk in [b"alpha".as_slice(), b"bravo", b"charlie"] {
+            blob_buf.add_chunk(chunk, &mut idx).await.unwrap();
+        }
+        blob_buf.finalize(&mut idx).await.unwrap();
 
-        // Upgrade: feed the v2 blob path through the shared rewriter.
+        let blob_path = idx.path_index.keys().next().unwrap().clone();
+        assert!(idx.get_blob_header(&blob_path).is_some());
+
+        // Simulate an older catalog with no mirrored header: the rewriter
+        // must fall back to recovering it from the object.
+        idx.blob_headers.clear();
+
         let mut candidates = HashSet::new();
-        candidates.insert(v2_path.clone());
+        candidates.insert(blob_path.clone());
         let result = rewrite_blobs(&mut idx, &backend, &keys, candidates)
             .await
             .unwrap();
         assert_eq!(result.blobs_repacked, 1);
-        assert_eq!(result.chunks_moved, 1);
-        assert_eq!(result.old_blobs, vec![v2_path.clone()]);
+        assert_eq!(result.chunks_moved, 3);
+        assert_eq!(result.old_blobs, vec![blob_path.clone()]);
 
-        // The old v2 blob still exists: the caller deletes it only after
-        // the catalog is persisted and pushed.
-        assert!(backend.exists(&v2_path).await.unwrap());
-
-        // The chunk now lives in a fresh v3 blob that is never scheduled
-        // for deletion.
-        let new_loc = idx.get_block_location_ref(&chunk_hash).unwrap();
-        assert_ne!(new_loc.blob_path(), &v2_path);
-        assert!(!result.old_blobs.contains(new_loc.blob_path()));
-        assert!(new_loc.compressed_end.is_some(), "upgraded chunk is v3");
-
-        let new_raw = backend.read_data(new_loc.blob_path()).await.unwrap();
-        assert_eq!(
-            format::peek_version(&new_raw),
-            Some(format::FORMAT_VERSION_V3)
-        );
-
-        // Data survives the upgrade byte-for-byte.
+        // Every moved chunk is readable in its new blob.
         let reader = EncBlobReader::new(keys.clone(), backend.clone());
-        let got = reader.get_bytes(&new_loc).await.unwrap();
-        assert_eq!(got, payload);
-
-        // Only now may the caller delete the replaced v2 blob.
-        let (deleted, errors) = delete_old_blobs(&backend, &result.old_blobs).await;
-        assert_eq!(deleted, 1);
-        assert_eq!(errors, Vec::new());
-        assert!(!backend.exists(&v2_path).await.unwrap());
-        assert!(backend.exists(new_loc.blob_path()).await.unwrap());
+        for expected in [b"alpha".as_slice(), b"bravo", b"charlie"] {
+            let hash = Hash::from(hash::multihash(expected).to_bytes());
+            let location = location_of(&idx, &hash);
+            let header = idx.get_blob_header(location.blob_path()).unwrap();
+            let entry = location.to_toc_entry(hash.clone());
+            let bytes = reader
+                .read_chunk_exact(location.blob_path(), header, &entry)
+                .await
+                .unwrap();
+            assert_eq!(bytes, expected);
+        }
     }
 
     #[tokio::test]

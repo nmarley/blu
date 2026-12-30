@@ -5,6 +5,17 @@
 //! together with its in-flight permit. The writer drops that permit only after
 //! the blob's chunks are on disk, so memory is bounded end to end.
 //!
+//! Fetching uses the contiguous segment spans the plan computed: a bulk
+//! restore reads the whole object in one GET, and a narrow selection reads one
+//! span from its first needed segment to its last. Only the planned spans are
+//! ever decrypted, so no padding and no unrequested chunk is touched.
+//!
+//! What crosses the producer/writer seam is decrypted *span* bytes
+//! ([`DecryptedBlobSpans`]), never decoded chunks: a blob's hold is bounded by
+//! its own payload (at most 16 MiB), and the writer decodes one chunk at a
+//! time. Per-blob peak memory is therefore the span buffer plus one chunk,
+//! not the sum of every chunk's decompressed size.
+//!
 //! Retries live in the backend [`Transport`](crate::storage::Transport), not
 //! here: each read goes through the observed variant so this layer still
 //! reports every retry as a [`RestoreEvent::BlobRetrying`].
@@ -18,26 +29,11 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::blob::format;
-use crate::compression::{decompress, IncrementalGzDecoder};
-use crate::dek_provider::{
-    decrypt_envelope, decrypt_v3_segments_into, last_segment_for, DekProvider,
-};
+use crate::blob::format::{self, BlobHeader, TocEntry, ON_DISK_SEGMENT_SIZE, SEGMENT_SIZE_USIZE};
+use crate::blob::{segment_span_for_entry, EncBlobReader};
+use crate::dek_provider::DekProvider;
 use crate::error::BluError;
 use crate::storage;
-
-/// Leading bytes probed to read a blob's format version and v3 header.
-///
-/// A v3 header is `28 + wrapped_dek_len` bytes; the age-wrapped DEK is far
-/// smaller than this window, so a single small range read normally answers
-/// both questions.
-const V3_HEADER_PROBE_BYTES: u64 = 512;
-
-/// Hard cap on a v3 header read from a blob.
-///
-/// The length field that drives a header extension is not authenticated, so
-/// a corrupt or hostile value must never become an unbounded fetch.
-const MAX_V3_HEADER_BYTES: usize = 64 * 1024;
 
 /// One blob fetch handed to a producer task.
 pub(super) struct BlobFetchJob {
@@ -45,8 +41,83 @@ pub(super) struct BlobFetchJob {
     pub(super) blob_idx: usize,
     /// Backend path of the blob.
     pub(super) blob_path: PathBuf,
-    /// Compressed-stream end to fetch instead of the whole blob.
-    pub(super) prefix_compressed_end: Option<u64>,
+    /// The blob's geometry and wrapped DEK.
+    pub(super) header: BlobHeader,
+    /// Contiguous segment spans the plan needs, in ascending order.
+    pub(super) spans: Vec<(u32, u32)>,
+    /// ToC entries to decode out of those spans.
+    pub(super) entries: Vec<TocEntry>,
+}
+
+/// Decrypted plaintext for the planned segment spans of one blob.
+///
+/// Each entry is `(first_segment, decrypted_segment_bytes)`, so the whole
+/// structure holds at most the blob's own payload (`<= 16 MiB`). The writer
+/// slices one chunk's stored payload out of it and decodes that chunk alone,
+/// which keeps per-blob restore memory at "span buffer plus one chunk" instead
+/// of the sum of every chunk's decompressed size.
+pub(super) struct DecryptedBlobSpans {
+    /// `(first segment index, decrypted plaintext of those segments)`.
+    spans: Vec<(u32, Vec<u8>)>,
+}
+
+impl DecryptedBlobSpans {
+    /// Wrap the decrypted spans of one blob.
+    fn new(spans: Vec<(u32, Vec<u8>)>) -> Self {
+        Self { spans }
+    }
+
+    /// The stored payload bytes of one ToC entry, borrowed from its span.
+    pub(super) fn stored(&self, entry: &TocEntry) -> Result<&[u8], BluError> {
+        let (entry_first, entry_last) = segment_span_for_entry(entry)?;
+        let (span_first, plaintext) = self
+            .spans
+            .iter()
+            .find(|(first, plaintext)| {
+                let segments = plaintext.len() / SEGMENT_SIZE_USIZE;
+                if segments == 0 {
+                    return false;
+                }
+                let last = first + segments as u32 - 1;
+                *first <= entry_first && entry_last <= last
+            })
+            .ok_or_else(|| {
+                BluError::Internal(format!(
+                    "chunk {} needs segments {}..={}, which the restore did not fetch",
+                    entry.chunk_hash.dbg_short(12),
+                    entry_first,
+                    entry_last
+                ))
+            })?;
+
+        let start = entry.payload_offset as usize - *span_first as usize * SEGMENT_SIZE_USIZE;
+        let end = start
+            .checked_add(entry.stored_len as usize)
+            .ok_or_else(|| BluError::Internal("chunk extent overflows".into()))?;
+        plaintext.get(start..end).ok_or_else(|| {
+            BluError::Internal(format!(
+                "chunk {} extent {}..{} is outside the {} decrypted span bytes",
+                entry.chunk_hash.dbg_short(12),
+                start,
+                end,
+                plaintext.len()
+            ))
+        })
+    }
+
+    /// Total decrypted bytes held, for bounds assertions.
+    #[cfg(test)]
+    pub(super) fn decrypted_bytes(&self) -> usize {
+        self.spans
+            .iter()
+            .map(|(_, plaintext)| plaintext.len())
+            .sum()
+    }
+
+    /// Number of spans held.
+    pub(super) fn span_count(&self) -> usize {
+        self.spans.len()
+    }
 }
 
 /// Everything a producer task needs to fetch, decrypt, and hand back a blob.
@@ -67,10 +138,10 @@ pub(super) enum WorkerMessage {
         attempt: usize,
         max_attempts: usize,
     },
-    /// A blob is decrypted and ready to write.
+    /// A blob's planned spans are decrypted and ready for the writer.
     BlobReady {
         blob_idx: usize,
-        decompressed: Vec<u8>,
+        spans: DecryptedBlobSpans,
         fetched_bytes: u64,
         permit: OwnedSemaphorePermit,
     },
@@ -122,12 +193,12 @@ pub(super) async fn run_producer(env: ProducerEnv, jobs: Vec<BlobFetchJob>) {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            match fetch_blob_plaintext(&job, &backend, &keys, &decrypt_sem, &tx).await {
-                Ok((decompressed, fetched_bytes)) => {
+            match fetch_blob_chunks(&job, &backend, &keys, &decrypt_sem, &tx).await {
+                Ok((spans, fetched_bytes)) => {
                     let _ = tx
                         .send(WorkerMessage::BlobReady {
                             blob_idx: job.blob_idx,
-                            decompressed,
+                            spans,
                             fetched_bytes,
                             permit,
                         })
@@ -177,115 +248,101 @@ async fn report_worker_exit(
         .await;
 }
 
-/// Fetch one blob and return its decrypted, decompressed plaintext.
+/// Fetch one blob's planned segments and decrypt them.
 ///
-/// A blob with a bounded prefix target reads only the header probe plus the
-/// segments the needed chunks reach; everything else is one whole-blob read.
-async fn fetch_blob_plaintext(
+/// A plan that covers every segment reads the object in one GET, after
+/// validating its on-disk header against the catalog mirror; otherwise each
+/// planned span is one exact-size ranged GET. Only the planned spans are
+/// decrypted, so a blob group never holds more than one blob's own payload.
+pub(super) async fn fetch_blob_chunks(
     job: &BlobFetchJob,
     backend: &storage::BackendKind,
     keys: &DekProvider,
     decrypt_sem: &Arc<Semaphore>,
     tx: &mpsc::Sender<WorkerMessage>,
-) -> Result<(Vec<u8>, u64), BluError> {
+) -> Result<(DecryptedBlobSpans, u64), BluError> {
     let path = job.blob_path.as_path();
+    let header = &job.header;
+    // A catalog header outside the v4 contract cannot describe any readable
+    // blob. `build_blob_order` already checked this; a producer that is
+    // handed a job directly must not skip it.
+    header.validate()?;
+    for entry in &job.entries {
+        format::validate_toc_entry(entry, header.payload_size())?;
+    }
 
-    let Some(max_compressed_end) = job.prefix_compressed_end else {
+    if job.spans.is_empty() {
+        return Ok((DecryptedBlobSpans::new(Vec::new()), 0));
+    }
+
+    let last_segment = header.segment_count - 1;
+    let planned_bytes: u64 = job
+        .spans
+        .iter()
+        .map(|(first, last)| (last - first + 1) as u64 * ON_DISK_SEGMENT_SIZE as u64)
+        .sum();
+    let whole_bytes = header.segment_count as u64 * ON_DISK_SEGMENT_SIZE as u64;
+    let covers_whole_blob = job.spans.len() == 1 && job.spans[0] == (0, last_segment);
+
+    if covers_whole_blob || planned_bytes >= whole_bytes {
         let raw = read_whole_blob(backend, path, tx).await?;
         let fetched_bytes = raw.len() as u64;
-        let decompressed = decrypt_raw_blob(raw, keys, decrypt_sem).await?;
-        return Ok((decompressed, fetched_bytes));
-    };
 
-    let probe = read_range(backend, path, 0, V3_HEADER_PROBE_BYTES, tx).await?;
-
-    if format::peek_version(&probe) != Some(format::FORMAT_VERSION_V3) {
-        // v2 (or an unreadable head): the whole box has to be read.
-        let raw = read_whole_blob(backend, path, tx).await?;
-        let fetched_bytes = probe.len() as u64 + raw.len() as u64;
-        let decompressed = decrypt_raw_blob(raw, keys, decrypt_sem).await?;
-        return Ok((decompressed, fetched_bytes));
-    }
-
-    let (header, payload_offset, mut buffer) = read_v3_header(backend, path, probe, tx).await?;
-
-    let up_to_seg = last_segment_for(max_compressed_end, header.segment_size);
-    if up_to_seg >= header.segment_count {
-        return Err(BluError::DecryptionFailed(format!(
-            "chunk compressed_end {} maps to segment {} but blob {} has {} segments",
-            max_compressed_end,
-            up_to_seg,
-            path.display(),
-            header.segment_count
-        )));
-    }
-
-    let prefix_end = (up_to_seg as u64 + 1)
-        .checked_mul(header.on_disk_segment_size() as u64)
-        .and_then(|end| end.checked_add(payload_offset as u64))
-        .ok_or_else(|| {
-            BluError::DecryptionFailed(format!(
-                "v3 segment prefix through segment {} overflows the address space",
-                up_to_seg
-            ))
-        })?;
-
-    if prefix_end > buffer.len() as u64 {
-        let tail = read_range(backend, path, buffer.len() as u64, prefix_end, tx).await?;
-        buffer.extend_from_slice(&tail);
-    }
-    let fetched_bytes = buffer.len() as u64;
-
-    let decompressed =
-        decrypt_v3_prefix(buffer, header, payload_offset, up_to_seg, keys, decrypt_sem).await?;
-    Ok((decompressed, fetched_bytes))
-}
-
-/// Parse a v3 header out of the probe, fetching the rest of the header when
-/// it is larger than the probe window.
-async fn read_v3_header(
-    backend: &storage::BackendKind,
-    path: &Path,
-    mut probe: Vec<u8>,
-    tx: &mpsc::Sender<WorkerMessage>,
-) -> Result<(format::V3Header, usize, Vec<u8>), BluError> {
-    if let Some(len_field) = probe.get(8..12) {
-        let wrapped_dek_len =
-            u32::from_le_bytes([len_field[0], len_field[1], len_field[2], len_field[3]]) as usize;
-        // 4 magic + 2 version + 2 kek_version + 4 length + DEK + 16 bytes of
-        // v3 tail (segment_size, segment_count, plaintext_len).
-        let full_header_len = 12usize
-            .checked_add(wrapped_dek_len)
-            .and_then(|len| len.checked_add(16))
-            .ok_or_else(|| {
-                BluError::DecryptionFailed(format!(
-                    "v3 header length overflows for {}",
-                    path.display()
-                ))
-            })?;
-        if full_header_len > MAX_V3_HEADER_BYTES {
+        // A whole-object GET is the one read path that sees the object's own
+        // header, so it must refuse a pre-v4 object here rather than letting
+        // it fail later as an opaque AEAD error.
+        let (on_disk_header, on_disk_header_len) = format::read_header(&raw)?;
+        EncBlobReader::verify_header_consistency(header, &on_disk_header)?;
+        if raw.len() != on_disk_header.total_size() {
             return Err(BluError::DecryptionFailed(format!(
-                "v3 header length {} exceeds the {} byte limit for {}",
-                full_header_len,
-                MAX_V3_HEADER_BYTES,
-                path.display()
+                "blob {} is {} bytes but its header describes {}; refusing a \
+                 truncated or oversized object",
+                path.display(),
+                raw.len(),
+                on_disk_header.total_size()
             )));
         }
-        if full_header_len > probe.len() {
-            let tail = read_range(
-                backend,
-                path,
-                probe.len() as u64,
-                full_header_len as u64,
-                tx,
-            )
-            .await?;
-            probe.extend_from_slice(&tail);
-        }
+
+        let plaintext = decrypt_span(
+            keys,
+            header,
+            0,
+            last_segment,
+            raw,
+            on_disk_header_len,
+            decrypt_sem,
+        )
+        .await?;
+        return Ok((DecryptedBlobSpans::new(vec![(0, plaintext)]), fetched_bytes));
     }
 
-    let (header, payload_offset) = format::read_header(&probe)?;
-    Ok((header, payload_offset, probe))
+    let mut decrypted = Vec::with_capacity(job.spans.len());
+    let mut fetched_bytes = 0u64;
+    for (first, last) in &job.spans {
+        let payload_start = header.header_size() as u64;
+        let start = payload_start + *first as u64 * ON_DISK_SEGMENT_SIZE as u64;
+        let end = payload_start + (*last as u64 + 1) * ON_DISK_SEGMENT_SIZE as u64;
+        let raw = read_range(backend, path, start, end, tx).await?;
+
+        // The range must be exactly the planned segments: a short range is a
+        // truncated object and a long one carries bytes nobody asked for.
+        let expected = (*last - *first + 1) as usize * ON_DISK_SEGMENT_SIZE;
+        if raw.len() != expected {
+            return Err(BluError::DecryptionFailed(format!(
+                "blob {} returned {} bytes for segments {}..={} (expected {})",
+                path.display(),
+                raw.len(),
+                first,
+                last,
+                expected
+            )));
+        }
+        fetched_bytes += raw.len() as u64;
+        let plaintext = decrypt_span(keys, header, *first, *last, raw, 0, decrypt_sem).await?;
+        decrypted.push((*first, plaintext));
+    }
+
+    Ok((DecryptedBlobSpans::new(decrypted), fetched_bytes))
 }
 
 /// One whole-blob GET, reporting each transport retry.
@@ -358,83 +415,49 @@ where
     .map_err(|e| BluError::Internal(format!("decrypt task failed: {}", e)))?
 }
 
-/// Decrypt and decompress a whole blob out of band.
+/// Decrypt the on-disk segments `first..=last` out of band.
 ///
-/// `raw` is moved into the blocking task so the ciphertext is dropped there,
-/// before the plaintext is handed back.
-async fn decrypt_raw_blob(
+/// `raw` holds the ciphertext bytes to decode and `base` is the offset of
+/// segment `first` inside it: `0` for a segment range GET, and the header
+/// size for a whole-object GET. `raw` is moved into the blocking task so the
+/// ciphertext is dropped there, before the plaintext is handed back.
+async fn decrypt_span(
+    keys: &DekProvider,
+    header: &BlobHeader,
+    first: u32,
+    last: u32,
     raw: Vec<u8>,
-    keys: &DekProvider,
+    base: usize,
     decrypt_sem: &Arc<Semaphore>,
 ) -> Result<Vec<u8>, BluError> {
     let keys = keys.clone();
+    let header = header.clone();
     with_decrypt_permit(decrypt_sem, move || {
-        let plaintext = decrypt_blob_to_plaintext(&raw, &keys);
+        let span_bytes = (last - first + 1) as usize * ON_DISK_SEGMENT_SIZE;
+        let end = base
+            .checked_add(span_bytes)
+            .ok_or_else(|| BluError::DecryptionFailed("blob segment range overflows".into()))?;
+        if raw.len() < end {
+            return Err(BluError::DecryptionFailed(format!(
+                "blob returned {} bytes but segments {}..={} need {} from offset {}",
+                raw.len(),
+                first,
+                last,
+                span_bytes,
+                base
+            )));
+        }
+
+        let dek = keys.unwrap_dek(&header.wrapped_dek, header.kek_version)?;
+        let aad = header.segment_aad();
+        let mut plaintext = Vec::with_capacity(span_bytes);
+        for index in first..=last {
+            let offset = base + (index - first) as usize * ON_DISK_SEGMENT_SIZE;
+            let record = &raw[offset..offset + ON_DISK_SEGMENT_SIZE];
+            plaintext.extend_from_slice(&dek.decrypt_segment(index as u64, &aad, record)?);
+        }
         drop(raw);
-        plaintext
+        Ok(plaintext)
     })
     .await
-}
-
-/// Decrypt a v3 segment prefix and decompress it out of band.
-///
-/// Out-of-band: `buffer` is moved into the blocking task and dropped there.
-async fn decrypt_v3_prefix(
-    buffer: Vec<u8>,
-    header: format::V3Header,
-    payload_offset: usize,
-    up_to_seg: u32,
-    keys: &DekProvider,
-    decrypt_sem: &Arc<Semaphore>,
-) -> Result<Vec<u8>, BluError> {
-    let keys = keys.clone();
-    with_decrypt_permit(decrypt_sem, move || {
-        let segment_bytes = buffer.get(payload_offset..).ok_or_else(|| {
-            BluError::DecryptionFailed(format!(
-                "v3 payload offset {} is past the {} byte prefix",
-                payload_offset,
-                buffer.len()
-            ))
-        })?;
-
-        let mut decoder = IncrementalGzDecoder::new();
-        decrypt_v3_segments_into(&header, 0, up_to_seg, segment_bytes, &keys, |plain| {
-            decoder
-                .push(plain)
-                .map_err(|e| BluError::DecryptionFailed(e.to_string()))
-        })?;
-
-        if up_to_seg == header.segment_count - 1 {
-            decoder
-                .finish()
-                .map_err(|e| BluError::DecryptionFailed(e.to_string()))
-        } else {
-            Ok(decoder.into_decompressed())
-        }
-    })
-    .await
-}
-
-/// Decrypt and decompress a whole blob file into plaintext chunk packing.
-///
-/// Handles both v2 (single AEAD box) and v3 (segmented AEAD). The v3 path
-/// streams segment-by-segment into the incremental gzip decoder, so the
-/// compressed stream is never materialized whole.
-pub(super) fn decrypt_blob_to_plaintext(
-    raw: &[u8],
-    keys: &DekProvider,
-) -> Result<Vec<u8>, BluError> {
-    match format::peek_version(raw) {
-        Some(format::FORMAT_VERSION_V3) => {
-            let (header, _) = format::read_header(raw)?;
-            let last_seg = header.segment_count.saturating_sub(1);
-            crate::dek_provider::decrypt_envelope_segmented_prefix(raw, last_seg, keys)
-        }
-        _ => {
-            let decrypted = decrypt_envelope(raw, keys)?;
-            decompress(&decrypted).map_err(|e| {
-                BluError::DecryptionFailed(format!("decompress after v2 decrypt: {}", e))
-            })
-        }
-    }
 }

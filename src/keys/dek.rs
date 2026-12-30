@@ -26,41 +26,46 @@ const NONCE_SIZE: usize = 12;
 
 /// Size of the ChaCha20-Poly1305 authentication tag in bytes.
 ///
-/// Every v3 segment on disk is `<segment plaintext> || <tag>`, so writers
+/// Every blob segment on disk is `<segment plaintext> || <tag>`, so writers
 /// use this to compute a blob's exact encrypted size up front.
 pub const TAG_SIZE: usize = 16;
 
 /// Overhead added by wrapping: nonce + tag.
 pub const WRAP_OVERHEAD: usize = NONCE_SIZE + TAG_SIZE;
 
-/// Header fields bound into each v3 segment's AEAD associated data.
+/// Size of the per-segment associated data in bytes.
+const AAD_SIZE: usize = 18;
+
+/// Header fields bound into each blob segment's AEAD associated data.
 ///
 /// Binding these fields into the segment tag prevents an attacker from
-/// rewriting the (plaintext) v3 header to alter blob geometry or the
-/// trim length without breaking authentication. The per-segment index
-/// is combined with these fields to form the full AAD:
-/// `index_le(8) || segment_size_le(4) || segment_count_le(4) ||
-/// plaintext_len_le(8)`.
-#[derive(Debug, Clone, Copy)]
+/// rewriting the (plaintext) header to alter the blob's geometry or its
+/// format without breaking authentication. The per-segment index is
+/// combined with these fields to form the full 18-byte AAD:
+/// `format_version_le(2) || segment_size_le(4) || segment_count_le(4) ||
+/// index_le(8)`.
+///
+/// `kek_version` is deliberately absent: rotating the KEK only rewraps the
+/// DEK and rewrites `kek_version` and `wrapped_dek`, which leaves every
+/// segment payload and tag valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentAad {
-    /// Segment size S in bytes (matches `V3Header::segment_size`).
+    /// Blob format version that sealed the segment.
+    pub format_version: u16,
+    /// Segment size S in bytes.
     pub segment_size: u32,
-    /// Number of segments K in the blob (matches
-    /// `V3Header::segment_count`).
+    /// Number of segments K in the blob.
     pub segment_count: u32,
-    /// Length of the compressed stream before padding (matches
-    /// `V3Header::plaintext_len`).
-    pub plaintext_len: u64,
 }
 
 impl SegmentAad {
-    /// Build the 24-byte AAD buffer for a given segment index.
-    fn aad_bytes(&self, index: u64) -> [u8; 24] {
-        let mut aad = [0u8; 24];
-        aad[0..8].copy_from_slice(&index.to_le_bytes());
-        aad[8..12].copy_from_slice(&self.segment_size.to_le_bytes());
-        aad[12..16].copy_from_slice(&self.segment_count.to_le_bytes());
-        aad[16..24].copy_from_slice(&self.plaintext_len.to_le_bytes());
+    /// Build the 18-byte AAD buffer for a given segment index.
+    fn aad_bytes(&self, index: u64) -> [u8; AAD_SIZE] {
+        let mut aad = [0u8; AAD_SIZE];
+        aad[0..2].copy_from_slice(&self.format_version.to_le_bytes());
+        aad[2..6].copy_from_slice(&self.segment_size.to_le_bytes());
+        aad[6..10].copy_from_slice(&self.segment_count.to_le_bytes());
+        aad[10..18].copy_from_slice(&index.to_le_bytes());
         aad
     }
 }
@@ -193,15 +198,15 @@ impl Dek {
             .map_err(|_| BluError::DecryptionFailed("DEK decrypt: authentication failed".into()))
     }
 
-    /// Encrypt a single segment of a v3 blob with this DEK.
+    /// Encrypt a single segment of a blob with this DEK.
     ///
-    /// The nonce is derived deterministically from the segment index
-    /// (4 zero bytes + 8-byte little-endian counter), not randomly.
-    /// The segment index and the v3 header fields in `aad` are passed
-    /// as AEAD associated data, so a segment cannot be reordered, spliced
-    /// into a different position, or paired with a rewritten header
-    /// (altered `segment_size`, `segment_count`, or `plaintext_len`)
-    /// without failing authentication.
+    /// The nonce is derived deterministically from the format version and
+    /// the segment index (see [`segment_nonce`]), not randomly. The
+    /// segment index and the geometry in `aad` are passed as AEAD
+    /// associated data, so a segment cannot be reordered, spliced into a
+    /// different position, or paired with a rewritten header (altered
+    /// `segment_size`, `segment_count`, or format version) without failing
+    /// authentication.
     ///
     /// Returns `ciphertext || tag (16)` (no inline nonce; the nonce is
     /// derived from the index by the caller's reader).
@@ -213,7 +218,7 @@ impl Dek {
     ) -> Result<Vec<u8>> {
         let cipher = ChaCha20Poly1305::new((&self.bytes).into());
 
-        let nonce_bytes = segment_nonce(index);
+        let nonce_bytes = segment_nonce(aad.format_version, index);
         let nonce = Nonce::from(nonce_bytes);
 
         let aad_bytes = aad.aad_bytes(index);
@@ -227,23 +232,23 @@ impl Dek {
             .map_err(|e| BluError::EncryptionFailed(format!("DEK encrypt_segment: {}", e)))
     }
 
-    /// Encrypt a whole v3 blob's compressed stream into `out`,
-    /// in place and in one pass.
+    /// Encrypt a whole blob payload into `out`, in place and in one pass.
     ///
-    /// `compressed` is split into `aad.segment_count` fixed-size
-    /// segments of `aad.segment_size` bytes. Each segment is appended to
-    /// `out`, zero-padded up to a full segment, encrypted in place with
+    /// `payload` is split into `aad.segment_count` fixed-size segments of
+    /// `aad.segment_size` bytes and must be exactly that long: callers
+    /// zero-pad the payload up to the geometry before sealing. Each
+    /// segment is appended to `out`, encrypted in place with
     /// [`encrypt_segment`](Self::encrypt_segment)'s nonce and AAD
     /// derivation, and followed by its 16-byte tag. The result is
-    /// byte-for-byte what `encrypt_segment` produces for each
-    /// zero-padded segment, with no intermediate plaintext copy: the
-    /// only buffer involved is the caller's `out`.
+    /// byte-for-byte what `encrypt_segment` produces for each segment,
+    /// with no intermediate plaintext copy: the only buffer involved is
+    /// the caller's `out`.
     ///
     /// `aad` is the single source of truth for the blob geometry, so a
-    /// `segment_count` that disagrees with `compressed` is rejected
-    /// rather than silently truncating the plaintext or appending extra
-    /// all-zero segments. A failure mid-way leaves `out` exactly as it
-    /// was on entry.
+    /// `segment_count` that disagrees with `payload` is rejected rather
+    /// than silently truncating plaintext or appending extra all-zero
+    /// segments. A failure mid-way leaves `out` exactly as it was on
+    /// entry.
     ///
     /// The AEAD cipher is constructed once for the whole blob rather
     /// than once per segment. Callers that want zero reallocations
@@ -251,7 +256,7 @@ impl Dek {
     /// before calling.
     pub fn encrypt_segments_into(
         &self,
-        compressed: &[u8],
+        payload: &[u8],
         aad: &SegmentAad,
         out: &mut Vec<u8>,
     ) -> Result<()> {
@@ -261,18 +266,21 @@ impl Dek {
                 "segment_size must be non-zero".into(),
             ));
         }
-        if aad.plaintext_len != compressed.len() as u64 {
+        let expected_len = (aad.segment_count as usize)
+            .checked_mul(segment_size)
+            .ok_or_else(|| {
+                BluError::EncryptionFailed(format!(
+                    "{} segments of {} bytes overflow the address space",
+                    aad.segment_count, segment_size
+                ))
+            })?;
+        if payload.len() != expected_len {
             return Err(BluError::EncryptionFailed(format!(
-                "v3 aad plaintext_len {} does not match the {} byte input",
-                aad.plaintext_len,
-                compressed.len()
-            )));
-        }
-        let expected_segments = compressed.len().div_ceil(segment_size).max(1);
-        if aad.segment_count as usize != expected_segments {
-            return Err(BluError::EncryptionFailed(format!(
-                "v3 aad segment_count {} does not match the {} segment(s) the input needs",
-                aad.segment_count, expected_segments
+                "payload is {} bytes but {} segments of {} bytes need exactly {}",
+                payload.len(),
+                aad.segment_count,
+                segment_size,
+                expected_len
             )));
         }
 
@@ -281,19 +289,11 @@ impl Dek {
 
         for i in 0..aad.segment_count as usize {
             let src_start = i * segment_size;
-            let src_end = (src_start + segment_size).min(compressed.len());
             let dst_start = out.len();
-
-            if src_start < compressed.len() {
-                out.extend_from_slice(&compressed[src_start..src_end]);
-            }
-            // Zero-pad this segment in place. The final segment is
-            // short; any segment past the end of the input is all
-            // padding.
-            out.resize(dst_start + segment_size, 0);
+            out.extend_from_slice(&payload[src_start..src_start + segment_size]);
 
             let index = i as u64;
-            let nonce = Nonce::from(segment_nonce(index));
+            let nonce = Nonce::from(segment_nonce(aad.format_version, index));
             let aad_bytes = aad.aad_bytes(index);
             let encrypted = {
                 let segment = &mut out[dst_start..dst_start + segment_size];
@@ -338,7 +338,7 @@ impl Dek {
 
         let cipher = ChaCha20Poly1305::new((&self.bytes).into());
 
-        let nonce_bytes = segment_nonce(index);
+        let nonce_bytes = segment_nonce(aad.format_version, index);
         let nonce = Nonce::from(nonce_bytes);
 
         let aad_bytes = aad.aad_bytes(index);
@@ -353,15 +353,17 @@ impl Dek {
     }
 }
 
-/// Construct the deterministic 12-byte nonce for a v3 segment.
+/// Construct the deterministic 12-byte nonce for a blob segment.
 ///
-/// The nonce is `[0x00; 4] || index.to_le_bytes()`. The 4-byte zero
-/// prefix reserves room for a future key-version or domain-separation
-/// byte without changing the nonce length. Uniqueness is guaranteed
-/// because each blob gets a fresh DEK, so the `(DEK, index)` pair is
-/// never reused.
-pub fn segment_nonce(index: u64) -> [u8; NONCE_SIZE] {
+/// The nonce is `format_version.to_be_bytes() || index.to_le_bytes()`. The
+/// four leading bytes are the format version, in the four reserved bytes
+/// inherited from v3 (where they are zero), so a v3 nonce can never collide
+/// with a v4 one even if a DEK were reused across formats. Uniqueness is
+/// otherwise guaranteed because each blob gets a fresh DEK, so the
+/// `(DEK, index)` pair is never reused.
+pub fn segment_nonce(format_version: u16, index: u64) -> [u8; NONCE_SIZE] {
     let mut nonce = [0u8; NONCE_SIZE];
+    nonce[0..4].copy_from_slice(&(format_version as u32).to_be_bytes());
     nonce[4..].copy_from_slice(&index.to_le_bytes());
     nonce
 }
@@ -390,28 +392,21 @@ mod test {
 
     fn test_aad() -> SegmentAad {
         SegmentAad {
+            format_version: 4,
             segment_size: 4096,
             segment_count: 4,
-            plaintext_len: 1000,
         }
     }
 
-    /// The reference construction: zero-pad a copy of the whole input,
-    /// then seal every segment with [`Dek::encrypt_segment`].
-    fn reference_segments(
-        dek: &Dek,
-        compressed: &[u8],
-        segment_size: usize,
-        aad: &SegmentAad,
-    ) -> Vec<u8> {
-        let mut padded = vec![0u8; aad.segment_count as usize * segment_size];
-        padded[..compressed.len()].copy_from_slice(compressed);
-
+    /// The reference construction: seal every segment of an already
+    /// geometry-sized payload with [`Dek::encrypt_segment`].
+    fn reference_segments(dek: &Dek, payload: &[u8], aad: &SegmentAad) -> Vec<u8> {
+        let segment_size = aad.segment_size as usize;
         let mut out = Vec::new();
         for i in 0..aad.segment_count as usize {
             let start = i * segment_size;
             let record = dek
-                .encrypt_segment(i as u64, aad, &padded[start..start + segment_size])
+                .encrypt_segment(i as u64, aad, &payload[start..start + segment_size])
                 .unwrap();
             out.extend_from_slice(&record);
         }
@@ -568,14 +563,37 @@ mod test {
 
     #[test]
     fn segment_nonce_construction() {
-        let nonce = segment_nonce(0);
-        assert_eq!(&nonce[0..4], &[0u8, 0, 0, 0]);
-        assert_eq!(&nonce[4..8], &[0u8, 0, 0, 0]);
-        assert_eq!(&nonce[8..12], &[0u8, 0, 0, 0]);
+        let nonce = segment_nonce(4, 0);
+        assert_eq!(nonce, [0u8, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
 
-        let nonce42 = segment_nonce(42);
-        assert_eq!(&nonce42[0..4], &[0u8, 0, 0, 0]);
+        let nonce42 = segment_nonce(4, 42);
+        assert_eq!(&nonce42[0..4], &[0u8, 0, 0, 4]);
         assert_eq!(u64::from_le_bytes(nonce42[4..12].try_into().unwrap()), 42);
+
+        // The format version occupies the reserved prefix, so a v3 nonce
+        // and a v4 nonce can never collide for the same index.
+        let v3 = segment_nonce(3, 42);
+        assert_eq!(&v3[0..4], &[0u8, 0, 0, 3]);
+        assert_ne_bytes(&v3, &nonce42);
+    }
+
+    fn assert_ne_bytes(left: &[u8], right: &[u8]) {
+        assert_ne!(left, right);
+    }
+
+    #[test]
+    fn segment_aad_layout_is_eighteen_bytes() {
+        let aad = SegmentAad {
+            format_version: 4,
+            segment_size: 65_536,
+            segment_count: 256,
+        };
+        let bytes = aad.aad_bytes(0x0102_0304_0506_0708);
+        assert_eq!(bytes.len(), 18);
+        assert_eq!(&bytes[0..2], &4u16.to_le_bytes());
+        assert_eq!(&bytes[2..6], &65_536u32.to_le_bytes());
+        assert_eq!(&bytes[6..10], &256u32.to_le_bytes());
+        assert_eq!(&bytes[10..18], &0x0102_0304_0506_0708u64.to_le_bytes());
     }
 
     #[test]
@@ -713,13 +731,13 @@ mod test {
     }
 
     #[test]
-    fn decrypt_segment_mismatched_plaintext_len_fails() {
+    fn decrypt_segment_mismatched_format_version_fails() {
         let dek = Dek::generate();
         let aad = test_aad();
         let ciphertext = dek.encrypt_segment(0, &aad, b"segment data").unwrap();
 
         let mut bad_aad = aad;
-        bad_aad.plaintext_len += 1;
+        bad_aad.format_version = 3;
         let result = dek.decrypt_segment(0, &bad_aad, &ciphertext);
         assert!(result.is_err());
     }
@@ -729,58 +747,55 @@ mod test {
         let dek = Dek::generate();
         let segment_size = 64usize;
 
-        // Empty input, an exact segment multiple, a partial single
-        // segment, and a multi-segment input with a partial tail.
-        let mut multi = vec![0xEFu8; segment_size * 2 + 17];
+        // An exact geometry multiple is required: a single segment, and a
+        // multi-segment payload with a varied tail.
+        let mut multi = vec![0xEFu8; segment_size * 3];
         multi[segment_size] ^= 0x01;
-        let cases: [Vec<u8>; 4] = [
-            Vec::new(),
-            vec![0xAB; segment_size * 3],
-            vec![0xCD; 10],
-            multi,
-        ];
+        let cases: [Vec<u8>; 2] = [vec![0xCD; segment_size], multi];
 
-        for compressed in cases {
-            let segment_count = compressed.len().div_ceil(segment_size).max(1);
+        for payload in cases {
+            let segment_count = payload.len() / segment_size;
             let aad = SegmentAad {
+                format_version: 4,
                 segment_size: segment_size as u32,
                 segment_count: segment_count as u32,
-                plaintext_len: compressed.len() as u64,
             };
-            let expected = reference_segments(&dek, &compressed, segment_size, &aad);
+            let expected = reference_segments(&dek, &payload, &aad);
             let expected_len = segment_count * (segment_size + TAG_SIZE);
 
             let mut out = Vec::with_capacity(expected_len);
-            dek.encrypt_segments_into(&compressed, &aad, &mut out)
-                .unwrap();
+            dek.encrypt_segments_into(&payload, &aad, &mut out).unwrap();
 
             assert_eq!(
                 out,
                 expected,
-                "ciphertext must match per-segment encryption for a {} byte input",
-                compressed.len()
+                "ciphertext must match per-segment encryption for a {} byte payload",
+                payload.len()
             );
             assert_eq!(
                 out.len(),
                 expected_len,
-                "sealed size mismatch for a {} byte input",
-                compressed.len()
+                "sealed size mismatch for a {} byte payload",
+                payload.len()
             );
             assert_eq!(
                 out.capacity(),
                 expected_len,
-                "a pre-sized buffer must never reallocate for a {} byte input",
-                compressed.len()
+                "a pre-sized buffer must never reallocate for a {} byte payload",
+                payload.len()
             );
 
-            // The final segment decrypts to the input's tail plus zeros.
-            let last = segment_count - 1;
-            let record = &out[last * (segment_size + TAG_SIZE)..];
-            let plain = dek.decrypt_segment(last as u64, &aad, record).unwrap();
-            assert_eq!(plain.len(), segment_size);
-            let valid = compressed.len().saturating_sub(last * segment_size);
-            assert_eq!(&plain[..valid], &compressed[last * segment_size..]);
-            assert!(plain[valid..].iter().all(|b| *b == 0));
+            // Every segment decrypts back to its plaintext slice.
+            for i in 0..segment_count {
+                let record =
+                    &out[i * (segment_size + TAG_SIZE)..(i + 1) * (segment_size + TAG_SIZE)];
+                let plain = dek.decrypt_segment(i as u64, &aad, record).unwrap();
+                assert_eq!(plain.len(), segment_size);
+                assert_eq!(
+                    &plain[..],
+                    &payload[i * segment_size..(i + 1) * segment_size]
+                );
+            }
         }
     }
 
@@ -788,9 +803,9 @@ mod test {
     fn encrypt_segments_into_rejects_zero_segment_size() {
         let dek = Dek::generate();
         let aad = SegmentAad {
+            format_version: 4,
             segment_size: 0,
             segment_count: 1,
-            plaintext_len: 4,
         };
         let mut out = Vec::new();
         let result = dek.encrypt_segments_into(b"data", &aad, &mut out);
@@ -799,57 +814,37 @@ mod test {
     }
 
     #[test]
-    fn encrypt_segments_into_rejects_short_segment_count() {
-        // Three segments of input, but the AAD claims two: accepting it
-        // would silently drop the final segment's plaintext.
+    fn encrypt_segments_into_rejects_short_payload() {
+        // Three segments of geometry, but only two segments of payload:
+        // accepting it would silently seal uninitialized segment data.
         let dek = Dek::generate();
-        let segment_size = 64usize;
-        let compressed = vec![0x42u8; segment_size * 3];
+        let payload = vec![0x42u8; 128];
         let aad = SegmentAad {
-            segment_size: segment_size as u32,
-            segment_count: 2,
-            plaintext_len: compressed.len() as u64,
+            format_version: 4,
+            segment_size: 64,
+            segment_count: 3,
         };
 
         let mut out = b"untouched".to_vec();
-        let result = dek.encrypt_segments_into(&compressed, &aad, &mut out);
+        let result = dek.encrypt_segments_into(&payload, &aad, &mut out);
         assert!(result.is_err());
         assert_eq!(out, b"untouched".to_vec(), "out must be left as it was");
     }
 
     #[test]
-    fn encrypt_segments_into_rejects_long_segment_count() {
-        // One segment of input, but the AAD claims two: accepting it
-        // would emit an extra all-zero segment that authenticates under
-        // a header the plaintext does not cover.
+    fn encrypt_segments_into_rejects_long_payload() {
+        // One segment of payload, but the AAD claims two: accepting it
+        // would drop plaintext the header claims to cover.
         let dek = Dek::generate();
-        let segment_size = 64usize;
-        let compressed = vec![0x24u8; 10];
+        let payload = vec![0x24u8; 128];
         let aad = SegmentAad {
-            segment_size: segment_size as u32,
-            segment_count: 2,
-            plaintext_len: compressed.len() as u64,
+            format_version: 4,
+            segment_size: 64,
+            segment_count: 1,
         };
 
         let mut out = Vec::new();
-        let result = dek.encrypt_segments_into(&compressed, &aad, &mut out);
-        assert!(result.is_err());
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn encrypt_segments_into_rejects_mismatched_plaintext_len() {
-        let dek = Dek::generate();
-        let segment_size = 64usize;
-        let compressed = vec![0x77u8; segment_size + 5];
-        let aad = SegmentAad {
-            segment_size: segment_size as u32,
-            segment_count: 2,
-            plaintext_len: compressed.len() as u64 + 1,
-        };
-
-        let mut out = Vec::new();
-        let result = dek.encrypt_segments_into(&compressed, &aad, &mut out);
+        let result = dek.encrypt_segments_into(&payload, &aad, &mut out);
         assert!(result.is_err());
         assert!(out.is_empty());
     }

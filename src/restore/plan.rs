@@ -374,7 +374,9 @@ fn inspect_part_file(part_path: &Path, fileref: &FileRef, file_size: u64) -> Opt
 /// Group pending chunks into one work item per blob, in file order.
 ///
 /// Walking files in sorted order and chunks in file order means the first
-/// file in the plan is satisfied as early as the blob layout allows.
+/// file in the plan is satisfied as early as the blob layout allows. Each
+/// blob's targets collapse into as few contiguous segment spans as their
+/// gaps allow.
 fn build_blob_order(
     blob_index: &BlobIndex,
     pending: &[PendingFile],
@@ -390,25 +392,39 @@ fn build_blob_order(
             let work_idx = match index_by_path.get(&blob_path) {
                 Some(&idx) => idx,
                 None => {
+                    let header =
+                        blob_index
+                            .get_blob_header(&blob_path)
+                            .cloned()
+                            .ok_or_else(|| {
+                                BluError::DecryptionFailed(format!(
+                                    "blob {} has no catalog header; restore needs the mirrored \
+                             geometry (run `blu doctor --full`, or re-import the catalog)",
+                                    blob_path.display()
+                                ))
+                            })?;
+                    // A catalog header outside the v4 contract cannot
+                    // describe a readable blob: refuse it before any fetch.
+                    header.validate()?;
                     let idx = blob_order.len();
                     index_by_path.insert(blob_path.clone(), idx);
                     blob_order.push(BlobWork {
                         blob_hash: storage::hash_from_path(&blob_path)?,
                         blob_path,
+                        header,
                         targets: Vec::new(),
-                        prefix_compressed_end: None,
+                        spans: Vec::new(),
                     });
                     idx
                 }
             };
 
-            total_bytes_to_write += location.position.size as u64;
+            let toc_entry = location.to_toc_entry(chunk.meta.hash.clone());
+            total_bytes_to_write += toc_entry.raw_len as u64;
             blob_order[work_idx].targets.push(ChunkWriteTarget {
                 file_idx,
                 file_offset: chunk.file_offset,
-                blob_offset: location.position.offset,
-                size: location.position.size,
-                compressed_end: location.compressed_end,
+                toc_entry,
                 chunk_meta: chunk.meta.clone(),
             });
         }
@@ -417,36 +433,36 @@ fn build_blob_order(
     for work in &mut blob_order {
         work.targets
             .sort_by_key(|target| (target.file_idx, target.file_offset));
-        work.prefix_compressed_end = prefix_compressed_end_for(blob_index, work);
+        work.spans = merge_segment_spans(&work.targets)?;
     }
 
     Ok((blob_order, total_bytes_to_write))
 }
 
-/// Largest compressed-stream end recorded for any chunk in a blob.
-fn blob_max_compressed_end(blob_index: &BlobIndex, blob_path: &Path) -> Option<u64> {
-    let chunks = blob_index.path_index.get(blob_path)?;
-    chunks
-        .iter()
-        .filter_map(|chunk_hash| blob_index.map.get(chunk_hash))
-        .filter_map(|location| location.compressed_end)
-        .max()
-}
-
-/// The prefix to fetch instead of a whole blob, when one range read covers
-/// every target in it.
+/// Collapse target segment intervals into contiguous spans.
 ///
-/// `None` means "read the whole blob", which is what a bulk restore of every
-/// chunk in the blob wants: one GET and no extra probe. A selective restore
-/// of leading chunks gets the exact prefix that reaches its last needed
-/// segment.
-fn prefix_compressed_end_for(blob_index: &BlobIndex, work: &BlobWork) -> Option<u64> {
-    let mut max_needed: Option<u64> = None;
-    for target in &work.targets {
-        let compressed_end = target.compressed_end?;
-        max_needed = Some(max_needed.map_or(compressed_end, |end| end.max(compressed_end)));
+/// Intervals merge when the next one starts at most one *unrequested*
+/// segment past the current span's end (`next.first <= current.last + 2`);
+/// a gap of two or more skipped segments splits the read. Everything inside
+/// a span is decrypted once, and chunks the selection did not ask for are
+/// never decoded.
+pub(super) fn merge_segment_spans(
+    targets: &[ChunkWriteTarget],
+) -> Result<Vec<(u32, u32)>, BluError> {
+    let mut intervals: Vec<(u32, u32)> = targets
+        .iter()
+        .map(|target| crate::blob::segment_span_for_entry(&target.toc_entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    intervals.sort_unstable();
+
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for (first, last) in intervals {
+        match spans.last_mut() {
+            Some(current) if first <= current.1.saturating_add(2) => {
+                current.1 = current.1.max(last);
+            }
+            _ => spans.push((first, last)),
+        }
     }
-    let needed = max_needed?;
-    let blob_max_end = blob_max_compressed_end(blob_index, &work.blob_path)?;
-    (needed < blob_max_end).then_some(needed)
+    Ok(spans)
 }

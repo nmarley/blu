@@ -12,11 +12,11 @@ use crate::hash::Hash;
 
 /// Local storage backend for managing data on a local filesystem.
 ///
-/// Tracks a cumulative count of bytes returned by read operations and a
-/// count of metadata probes as observability hooks. Both counters are
-/// shared across clones (they live behind `Arc`s), so a cloned backend
-/// handed to a reader still reports through the original. They default
-/// to zero and cost a single relaxed atomic add per operation.
+/// Tracks a cumulative count of read requests and the bytes they returned,
+/// plus a count of metadata probes, as observability hooks. All counters
+/// are shared across clones (they live behind `Arc`s), so a cloned backend
+/// handed to a reader still reports through the original. They default to
+/// zero and cost a single relaxed atomic add per operation.
 ///
 /// Filesystem I/O methods run through the shared [`Transport`], so the
 /// process-wide concurrency budget applies to local disk exactly as it does
@@ -29,6 +29,7 @@ use crate::hash::Hash;
 pub struct Local {
     datadir: PathBuf,
     bytes_read: Arc<AtomicU64>,
+    read_calls: Arc<AtomicU64>,
     stat_calls: Arc<AtomicU64>,
     transport: Transport,
 }
@@ -45,6 +46,7 @@ impl Local {
         Self {
             datadir: datadir.as_ref().to_path_buf(),
             bytes_read: Arc::new(AtomicU64::new(0)),
+            read_calls: Arc::new(AtomicU64::new(0)),
             stat_calls: Arc::new(AtomicU64::new(0)),
             transport: Transport::new(transport),
         }
@@ -61,6 +63,14 @@ impl Local {
     /// prefix-fetch win against a v2 whole-blob read.
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read.load(Ordering::Relaxed)
+    }
+
+    /// Number of `read_data` / `read_range` calls served on this backend
+    /// (and its clones) since creation. Paired with [`Local::bytes_read`],
+    /// this pins both the request count and the exact byte range of a read
+    /// path under test.
+    pub fn read_calls(&self) -> u64 {
+        self.read_calls.load(Ordering::Relaxed)
     }
 
     /// Metadata probes (`exists` plus `stat_object`) on this backend
@@ -251,6 +261,7 @@ impl Local {
     async fn read_data_once(&self, path: &Path) -> Result<Vec<u8>, BluError> {
         let full_path = self.datadir.join(path);
         let data = tokio::fs::read(&full_path).await?;
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.bytes_read
             .fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(data)
@@ -269,6 +280,7 @@ impl Local {
         let len = end.saturating_sub(start);
         let mut buf = Vec::new();
         file.take(len).read_to_end(&mut buf).await?;
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.bytes_read
             .fetch_add(buf.len() as u64, Ordering::Relaxed);
         Ok(buf)

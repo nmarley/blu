@@ -1604,7 +1604,11 @@ pub(crate) mod test {
             .unwrap();
         cfg.push_indexes(&backend).await.unwrap();
 
-        let mut plain = PlainIndex::new_empty();
+        // Load the published index rather than minting a fresh one: a brand
+        // new `PlainIndex` would stamp `created_at` with the current second,
+        // and a slow machine could put that after the remote's, which is an
+        // index-identity change the merge then rewrites.
+        let mut plain = cfg.load_plain_index_or_default(&keys);
         let f = vault.join("only-local.txt");
         fs::write(&f, b"local").unwrap();
         plain.add(&f).unwrap();

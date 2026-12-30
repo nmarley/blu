@@ -13,13 +13,14 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, Semaphore};
 
+use crate::blob::format;
 use crate::block::ChunkMeta;
 use crate::dek_provider::DekProvider;
 use crate::error::BluError;
 use crate::hash::{self, Hash, StreamingHash};
 use crate::storage;
 
-use super::fetch::{run_producer, BlobFetchJob, ProducerEnv, WorkerMessage};
+use super::fetch::{run_producer, BlobFetchJob, DecryptedBlobSpans, ProducerEnv, WorkerMessage};
 use super::{BlobWork, PendingFile, RestoreConfig, RestoreEvent, RestorePlan, RestoreSummary};
 
 /// Buffer size used to stream a finished `.part` file through Blake3.
@@ -58,7 +59,13 @@ pub async fn execute_restore(
         .map(|(blob_idx, work)| BlobFetchJob {
             blob_idx,
             blob_path: work.blob_path.clone(),
-            prefix_compressed_end: work.prefix_compressed_end,
+            header: work.header.clone(),
+            spans: work.spans.clone(),
+            entries: work
+                .targets
+                .iter()
+                .map(|target| target.toc_entry.clone())
+                .collect(),
         })
         .collect();
 
@@ -107,21 +114,21 @@ pub async fn execute_restore(
             }
             WorkerMessage::BlobReady {
                 blob_idx,
-                decompressed,
+                spans,
                 fetched_bytes,
                 permit,
             } => {
                 let written = write_blob_group(
                     blob_idx,
                     &blob_order,
-                    &decompressed,
+                    &spans,
                     &mut files,
                     &mut runtime,
                     &mut summary,
                     &mut on_event,
                 );
                 if let Err(e) = written {
-                    drop(decompressed);
+                    drop(spans);
                     drop(permit);
                     abort_error = Some(e);
                     break;
@@ -135,7 +142,7 @@ pub async fn execute_restore(
                     blobs_total,
                     fetched_bytes,
                 });
-                drop(decompressed);
+                drop(spans);
                 drop(permit);
             }
         }
@@ -241,12 +248,15 @@ fn open_part_for_write(
 
 /// Write one decrypted blob into every `.part` file that needs its chunks.
 ///
-/// Files are written in plan order, one open descriptor at a time, and each
-/// file is verified and renamed as soon as its last chunk lands.
+/// Each target's stored payload is sliced out of the blob's decrypted spans
+/// and decoded on its own, then written and dropped before the next chunk is
+/// decoded. Peak memory per blob is therefore the span buffer (at most the
+/// blob's 16 MiB payload) plus one decoded chunk (at most 2 MiB), never the
+/// sum of every chunk's decompressed size.
 fn write_blob_group(
     blob_idx: usize,
     blob_order: &[BlobWork],
-    decompressed: &[u8],
+    spans: &DecryptedBlobSpans,
     files: &mut [PendingFile],
     runtime: &mut [FileRuntime],
     summary: &mut RestoreSummary,
@@ -254,10 +264,10 @@ fn write_blob_group(
 ) -> Result<(), BluError> {
     let work = &blob_order[blob_idx];
     debug!(
-        "writing {} chunk(s) from blob {} ({} plaintext bytes)",
+        "writing {} chunk(s) from blob {} ({} decrypted span(s))",
         work.targets.len(),
         work.blob_hash.dbg_short(9),
-        decompressed.len()
+        spans.span_count()
     );
 
     let mut cursor = 0usize;
@@ -276,35 +286,29 @@ fn write_blob_group(
         let mut batch_bytes = 0u64;
 
         for target in targets {
-            let chunk_end = target.blob_offset.checked_add(target.size).ok_or_else(|| {
-                BluError::Internal(format!(
-                    "chunk position overflows in blob {}: offset={} size={}",
-                    work.blob_path.display(),
-                    target.blob_offset,
-                    target.size
-                ))
-            })?;
-            let chunk_bytes = decompressed
-                .get(target.blob_offset..chunk_end)
-                .ok_or_else(|| {
-                    BluError::Internal(format!(
-                        "chunk slice out of bounds in blob {}: offset={} size={} blob_len={}",
-                        work.blob_path.display(),
-                        target.blob_offset,
-                        target.size,
-                        decompressed.len()
-                    ))
-                })?;
+            // Decode exactly one chunk out of the span buffer, write it, and
+            // drop it before touching the next chunk.
+            let chunk_bytes = match decode_target(spans, target) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    drop(handle);
+                    let _ = std::fs::remove_file(&file.part_path);
+                    return Err(e);
+                }
+            };
 
-            if let Err(e) = verify_chunk_bytes(chunk_bytes, &target.chunk_meta) {
+            if let Err(e) = verify_chunk_bytes(&chunk_bytes, &target.chunk_meta) {
                 drop(handle);
                 let _ = std::fs::remove_file(&file.part_path);
                 return Err(e);
             }
 
-            handle.write_all_at(chunk_bytes, target.file_offset)?;
+            handle.write_all_at(&chunk_bytes, target.file_offset)?;
+            let written_bytes = chunk_bytes.len() as u64;
+            drop(chunk_bytes);
+
             state.remaining_chunks = state.remaining_chunks.saturating_sub(1);
-            batch_bytes += target.size as u64;
+            batch_bytes += written_bytes;
         }
         drop(handle);
 
@@ -334,6 +338,15 @@ fn write_blob_group(
     }
 
     Ok(())
+}
+
+/// Slice one target's stored payload out of the blob's spans and decode it.
+fn decode_target(
+    spans: &DecryptedBlobSpans,
+    target: &super::ChunkWriteTarget,
+) -> Result<Vec<u8>, BluError> {
+    let stored = spans.stored(&target.toc_entry)?;
+    format::decode_chunk_payload(&target.toc_entry, stored)
 }
 
 /// Verify restored chunk bytes match catalog size and multihash.

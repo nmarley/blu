@@ -886,18 +886,18 @@ fn leftover_parts(root: &Path) -> Vec<PathBuf> {
 
 /// Multi-blob restore over a slow, flaky S3-shaped link.
 ///
-/// Four encrypted v3 blobs are stored in the mock server; every blob's
+/// Four encrypted v4 blobs are stored in the mock server; every blob's
 /// first GET gets a 503, and every request pays latency. The restore
 /// must still finish with zero failed blobs and byte-exact files,
 /// which is only possible if the transport retries with backoff while
 /// keeping the same bounded concurrency budget.
 #[tokio::test]
 async fn mock_slow_link_restore_end_to_end() {
+    use crate::blob::format::{self, TocEntry};
+    use crate::blob::seal_blob_v4;
     use crate::block::{ChunkMeta, FileRef, PlainIndex};
     use crate::catalog::{BlobBlockLocation, BlobIndex};
-    use crate::compression::compress_with_progress;
-    use crate::dek_provider::{encrypt_envelope_segmented, DekProvider};
-    use crate::io::Position;
+    use crate::dek_provider::DekProvider;
     use crate::keys::kek::Kek;
     use crate::restore::{execute_restore, plan_restore, RestoreConfig, RestoreEvent};
 
@@ -921,36 +921,37 @@ async fn mock_slow_link_restore_end_to_end() {
         let second = content[2500..].to_vec();
         let chunks = [first, second];
 
-        let mut joined = Vec::new();
-        let mut endpoints = Vec::new();
+        // Two chunks packed into one v4 blob: a 1 MiB ladder rung whose
+        // data lives in the first segment only.
+        let mut payload = Vec::new();
+        let mut entries = Vec::new();
         for chunk in &chunks {
-            joined.extend_from_slice(chunk);
-            endpoints.push(joined.len());
+            let (stored, codec) = format::compress_chunk(chunk).unwrap();
+            entries.push(TocEntry {
+                chunk_hash: Hash::from(multihash(chunk).to_bytes()),
+                payload_offset: payload.len() as u32,
+                stored_len: stored.len() as u32,
+                raw_len: chunk.len() as u32,
+                codec: codec.to_u8(),
+            });
+            payload.extend_from_slice(&stored);
         }
-        let (compressed, compressed_ends) = compress_with_progress(&joined, &endpoints).unwrap();
-        let blob = encrypt_envelope_segmented(&compressed, 4096, &keys).unwrap();
-        let blob_hash = Hash::from(multihash(&blob).to_bytes());
+        let sealed = seal_blob_v4(payload, entries.clone(), &keys).unwrap();
+        let blob_hash = sealed.blob_hash.clone();
         let blob_path = super::super::path_for(&blob_hash).unwrap();
         let key = blob_path.to_string_lossy().to_string();
-        server.put(&key, object(&blob));
+        server.put(&key, object(&sealed.encrypted_bytes));
         server.inner.inject_fault("GET", &key, 1);
         blob_keys.push(key);
 
-        let mut offset = 0usize;
+        blob_index.set_blob_header(blob_path.clone(), sealed.header);
         let mut metas = Vec::new();
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let chunk_hash = Hash::from(multihash(chunk).to_bytes());
-            let location = BlobBlockLocation::new_v3(
-                blob_path.clone(),
-                Position {
-                    offset,
-                    size: chunk.len(),
-                },
-                compressed_ends[idx],
+        for (chunk, entry) in chunks.iter().zip(entries.iter()) {
+            blob_index.add_chunk_location(
+                &entry.chunk_hash,
+                &BlobBlockLocation::new(blob_path.clone(), entry),
             );
-            blob_index.add_chunk_location(&chunk_hash, &location);
             metas.push(ChunkMeta::new(chunk));
-            offset += chunk.len();
         }
 
         let mut hasher = crate::hash::StreamingHash::new();

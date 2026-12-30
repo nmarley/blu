@@ -1,19 +1,26 @@
-//! Encrypted blob storage: the segmented AEAD blob format, the buffered
-//! writer, the prefix reader, and the repack and rewrite helpers.
+//! Encrypted blob storage: the `BLUB` v4 blob format, the buffered writer,
+//! the segment reader, and the repack and rewrite helpers.
 //!
-//! Blobs are content-addressed ciphertext files. New blobs use the
-//! segmented v3 format in [`format`], so a reader can fetch and decrypt
-//! only the segments covering a chunk instead of the whole file.
+//! Blobs are content-addressed ciphertext objects. A v4 blob is a plaintext
+//! header plus fixed-size, independently authenticated 64 KiB segments, with
+//! a tail table of contents inside the encrypted payload ([`format`]). A
+//! reader fetches and decrypts only the segments covering one chunk.
+//!
+//! Nothing in this module opens the catalog: blob code takes geometry and
+//! DEK material as values, and `src/catalog/` supplies them.
 
 pub mod format;
 mod reader;
 mod rewrite;
 mod writer;
 
-pub(crate) use reader::BLOB_CACHE_CAPACITY;
-pub use reader::{EncBlobReader, DEFAULT_SEGMENT_SIZE};
+pub use format::{BlobHeader, BlobToc, ChunkCodec, TocEntry};
+pub use reader::{
+    segment_span_for_entry, EncBlobReader, MAX_SEGMENT_CACHE_BYTES, SEGMENT_CACHE_BYTES,
+    SERVE_WINDOW_SEGMENTS,
+};
 pub use rewrite::{delete_old_blobs, repack_blobs, rewrite_blobs, RepackResult};
-pub use writer::BlobBuffer;
+pub use writer::{seal_blob_v4, BlobBuffer, SealedBlob, BLOB_TARGET_BYTES};
 
 /// Telemetry from [`BlobBuffer`] seal/upload work.
 ///

@@ -56,8 +56,8 @@ mod test {
             kek_dir: Some(kek_dir.to_string()),
         };
 
-        let plaintext = b"agent DekProvider v2 round-trip test";
-        let ciphertext = encrypt_envelope(plaintext, FileType::Blob, &keys).unwrap();
+        let plaintext = b"agent DekProvider v2 index envelope round-trip test";
+        let ciphertext = encrypt_envelope(plaintext, FileType::Index, &keys).unwrap();
         let decrypted = decrypt_envelope(&ciphertext, &keys).unwrap();
         assert_eq!(&decrypted, plaintext);
 

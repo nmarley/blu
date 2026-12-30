@@ -273,7 +273,6 @@ mod test {
     use crate::catalog::store::RedbStore;
     use crate::catalog::{BlobBlockLocation, BlobIndex};
     use crate::hash::{self, Hash};
-    use crate::io::Position;
     use crate::storage::{Local, ObjectAvailability, ObjectStat};
     use crate::tag::TagIndex;
     use tempfile::tempdir;
@@ -309,9 +308,12 @@ mod test {
             let hash = chunk_hash(&format!("chunk-{i}"));
             let location = BlobBlockLocation::new(
                 path.clone(),
-                Position {
-                    offset,
-                    size: chunk_size,
+                &crate::blob::TocEntry {
+                    chunk_hash: hash.clone(),
+                    payload_offset: offset as u32,
+                    stored_len: chunk_size as u32,
+                    raw_len: chunk_size as u32,
+                    codec: 0,
                 },
             );
             blob_index.add_chunk_location(&hash, &location);

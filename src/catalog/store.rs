@@ -6,13 +6,14 @@
 //! not pin hundreds of megabytes of deserialized HashMaps in resident
 //! memory.
 //!
-//! Seven tables map directly onto the existing index types:
+//! Eight tables map directly onto the existing index types:
 //!
 //! | Table | Key | Value | Source |
 //! |-------|-----|-------|--------|
 //! | `path_index` | relative path (`&str`) | file hash bytes (`&[u8]`) | `PlainIndex::build_path_index()` |
 //! | `file_index` | file hash bytes (`&[u8]`) | `FileRef` CBOR (`&[u8]`) | `PlainIndex::files` |
 //! | `blob_index` | chunk hash bytes (`&[u8]`) | `BlobBlockLocation` CBOR (`&[u8]`) | `BlobIndex::map` |
+//! | `blob_headers` | blob path (`&str`) | `BlobHeader` CBOR (`&[u8]`) | `BlobIndex::blob_headers` |
 //! | `tag_index` | tag string (`&str`) | `HashSet<Hash>` CBOR (`&[u8]`) | `TagIndex::tag_files` |
 //! | `block_index` | chunk hash bytes (`&[u8]`) | `BlockRef` CBOR (`&[u8]`) | `PlainIndex::blocks` |
 //! | `file_times` | file hash bytes (`&[u8]`) | Unix seconds (`i64`) | `PlainIndex::file_times` |
@@ -34,6 +35,7 @@ use std::path::{Path, PathBuf};
 use chrono::Timelike;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
+use crate::blob::format::BlobHeader;
 use crate::block::BlockRef;
 use crate::block::FileRef;
 use crate::block::PlainIndex;
@@ -52,6 +54,12 @@ const FILE_INDEX: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("file
 
 /// chunk_hash -> BlobBlockLocation CBOR. Keys are raw multihash bytes.
 const BLOB_INDEX: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("blob_index");
+
+/// blob path -> BlobHeader CBOR. Keys are relative blob paths (UTF-8).
+///
+/// Mirrors the plaintext header of every live blob so a chunk read needs
+/// no byte-0 probe and no extra round trip.
+const BLOB_HEADERS: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("blob_headers");
 
 /// tag -> file_hashes CBOR. Keys are sanitized tag strings (UTF-8).
 const TAG_INDEX: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("tag_index");
@@ -121,7 +129,7 @@ pub struct DeleteStats {
 impl RedbStore {
     /// Open an existing redb database, or create one at the given path
     /// if it does not exist. The parent directory must already exist.
-    /// All nine tables are created if they do not already exist.
+    /// All ten tables are created if they do not already exist.
     pub fn open(path: &Path) -> Result<Self, BluError> {
         let db = Database::create(path)?;
 
@@ -132,6 +140,7 @@ impl RedbStore {
             let _ = txn.open_table(PATH_INDEX)?;
             let _ = txn.open_table(FILE_INDEX)?;
             let _ = txn.open_table(BLOB_INDEX)?;
+            let _ = txn.open_table(BLOB_HEADERS)?;
             let _ = txn.open_table(TAG_INDEX)?;
             let _ = txn.open_table(BLOCK_INDEX)?;
             let _ = txn.open_table(FILE_TIMES)?;
@@ -150,9 +159,9 @@ impl RedbStore {
     /// post-push path: after the merged indexes are published, redb is
     /// rebuilt from them so remote additions show up immediately.
     ///
-    /// Populates eight tables: path_index, file_index, blob_index,
-    /// tag_index, block_index, file_times, deleted_files, and
-    /// retired_blobs.
+    /// Populates nine tables: path_index, file_index, blob_index,
+    /// blob_headers, tag_index, block_index, file_times, deleted_files,
+    /// and retired_blobs.
     ///
     /// Every one of those tables is cleared inside the same write
     /// transaction before the fresh rows are inserted. Inserting over the
@@ -175,6 +184,7 @@ impl RedbStore {
             let mut path_table = txn.open_table(PATH_INDEX)?;
             let mut file_table = txn.open_table(FILE_INDEX)?;
             let mut blob_table = txn.open_table(BLOB_INDEX)?;
+            let mut blob_headers_table = txn.open_table(BLOB_HEADERS)?;
             let mut tag_table = txn.open_table(TAG_INDEX)?;
             let mut block_table = txn.open_table(BLOCK_INDEX)?;
             let mut file_times_table = txn.open_table(FILE_TIMES)?;
@@ -186,6 +196,7 @@ impl RedbStore {
             path_table.retain(|_, _| false)?;
             file_table.retain(|_, _| false)?;
             blob_table.retain(|_, _| false)?;
+            blob_headers_table.retain(|_, _| false)?;
             tag_table.retain(|_, _| false)?;
             block_table.retain(|_, _| false)?;
             file_times_table.retain(|_, _| false)?;
@@ -206,6 +217,11 @@ impl RedbStore {
                 let key = chunk_hash.to_bytes();
                 let value = serialize_cbor(location)?;
                 blob_table.insert(key.as_slice(), value.as_slice())?;
+            }
+            for (blob_path, header) in &blob.blob_headers {
+                let path_str = blob_path.to_string_lossy();
+                let value = serialize_cbor(header)?;
+                blob_headers_table.insert(path_str.as_ref(), value.as_slice())?;
             }
             for (chunk_hash, blockref) in plain.blocks_map_ref() {
                 let key = chunk_hash.to_bytes();
@@ -363,6 +379,17 @@ impl RedbStore {
         Ok(removed)
     }
 
+    /// Look up a blob's mirrored plaintext header by blob path.
+    pub fn get_blob_header(&self, blob_path: &Path) -> Result<Option<BlobHeader>, BluError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(BLOB_HEADERS)?;
+        let path_str = blob_path.to_string_lossy();
+        match table.get(path_str.as_ref())? {
+            Some(guard) => Ok(Some(deserialize_cbor(guard.value())?)),
+            None => Ok(None),
+        }
+    }
+
     /// Insert or replace a `FileRef` for the given file hash, and
     /// update the path index for all paths in the `FileRef`.
     ///
@@ -407,6 +434,10 @@ impl RedbStore {
     /// blob index (dedup hits) must not be re-inserted, so the caller
     /// filters them out before calling.
     ///
+    /// `blob_headers` carries the mirrored plaintext header of every blob
+    /// this request created, so a read straight from the catalog has the
+    /// blob's geometry and wrapped DEK without probing byte 0.
+    ///
     /// The `blockref_updates` slice carries `(chunk_hash, file_hash,
     /// position)` triples for every chunk in the new file, deduped or
     /// not. Each triple is merged into the existing BlockRef for that
@@ -420,6 +451,7 @@ impl RedbStore {
         fileref: &FileRef,
         path: &str,
         new_blob_locations: &[(Hash, BlobBlockLocation)],
+        blob_headers: &HashMap<PathBuf, BlobHeader>,
         blockref_updates: &[(Hash, Hash, Position)],
     ) -> Result<(), BluError> {
         let txn = self.db.begin_write()?;
@@ -427,6 +459,7 @@ impl RedbStore {
             let mut file_table = txn.open_table(FILE_INDEX)?;
             let mut path_table = txn.open_table(PATH_INDEX)?;
             let mut blob_table = txn.open_table(BLOB_INDEX)?;
+            let mut blob_headers_table = txn.open_table(BLOB_HEADERS)?;
             let mut block_table = txn.open_table(BLOCK_INDEX)?;
             let mut file_times_table = txn.open_table(FILE_TIMES)?;
             let mut deleted_table = txn.open_table(DELETED_FILES)?;
@@ -474,6 +507,11 @@ impl RedbStore {
                 let key = chunk_hash.to_bytes();
                 let value = serialize_cbor(location)?;
                 blob_table.insert(key.as_slice(), value.as_slice())?;
+            }
+            for (blob_path, header) in blob_headers {
+                let path_str = blob_path.to_string_lossy();
+                let value = serialize_cbor(header)?;
+                blob_headers_table.insert(path_str.as_ref(), value.as_slice())?;
             }
 
             // Build a per-chunk_hash accumulator so multiple chunk
@@ -592,6 +630,7 @@ impl RedbStore {
             let mut file_table = txn.open_table(FILE_INDEX)?;
             let mut path_table = txn.open_table(PATH_INDEX)?;
             let mut blob_table = txn.open_table(BLOB_INDEX)?;
+            let mut blob_headers_table = txn.open_table(BLOB_HEADERS)?;
             let mut block_table = txn.open_table(BLOCK_INDEX)?;
             let mut tag_table = txn.open_table(TAG_INDEX)?;
             let mut file_times_table = txn.open_table(FILE_TIMES)?;
@@ -729,6 +768,7 @@ impl RedbStore {
                                     let path_str = path.to_string_lossy();
                                     retired_table.insert(path_str.as_ref(), ())?;
                                     pending_table.insert(path_str.as_ref(), ())?;
+                                    blob_headers_table.remove(path_str.as_ref())?;
                                     stats.blobs_dead.push(path.clone());
                                 }
                             }
@@ -988,6 +1028,18 @@ impl RedbStore {
             }
         }
 
+        // Dump blob_headers -> BlobIndex.blob_headers
+        {
+            let headers_table = txn.open_table(BLOB_HEADERS)?;
+            for item in headers_table.iter()? {
+                let (key_guard, value_guard) = item?;
+                let header: BlobHeader = deserialize_cbor(value_guard.value())?;
+                blob_index
+                    .blob_headers
+                    .insert(PathBuf::from(key_guard.value()), header);
+            }
+        }
+
         // Dump retired_blobs -> BlobIndex.retired_blobs
         {
             let retired_table = txn.open_table(RETIRED_BLOBS)?;
@@ -1144,6 +1196,7 @@ mod test {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::blob::format::{TocEntry, SEGMENT_SIZE};
     use crate::block::ChunkMeta;
     use crate::io::Position;
 
@@ -1179,28 +1232,37 @@ mod test {
 
     fn test_blob_index() -> BlobIndex {
         let mut blob = BlobIndex::default();
+        let path = PathBuf::from("d/dd4/dd4ce/dd4ce38e");
 
-        let location_a = BlobBlockLocation::new(
-            PathBuf::from("d/dd4/dd4ce/dd4ce38e"),
-            Position {
-                offset: 0,
-                size: 4096,
-            },
-        );
-        // location_b carries compressed_end to verify it round-trips
+        // location_b is zstd-framed to verify the codec round-trips
         // through the redb blob_index table.
-        let location_b = BlobBlockLocation::new_v3(
-            PathBuf::from("d/dd4/dd4ce/dd4ce38e"),
-            Position {
-                offset: 4096,
-                size: 4096,
-            },
-            8000,
-        );
+        let location_a = BlobBlockLocation::new(path.clone(), &test_toc_entry(HASH_A, 0, 4096, 0));
+        let location_b =
+            BlobBlockLocation::new(path.clone(), &test_toc_entry(HASH_B, 4096, 8000, 1));
 
         blob.add_chunk_location(&Hash::from(HASH_A), &location_a);
         blob.add_chunk_location(&Hash::from(HASH_B), &location_b);
+        blob.set_blob_header(path, test_blob_header());
         blob
+    }
+
+    fn test_toc_entry(chunk_hash: &str, offset: u32, stored_len: u32, codec: u8) -> TocEntry {
+        TocEntry {
+            chunk_hash: Hash::from(chunk_hash),
+            payload_offset: offset,
+            stored_len,
+            raw_len: if codec == 0 { stored_len } else { 8192 },
+            codec,
+        }
+    }
+
+    fn test_blob_header() -> BlobHeader {
+        BlobHeader {
+            kek_version: 0,
+            wrapped_dek: vec![0xAA; 60],
+            segment_size: SEGMENT_SIZE,
+            segment_count: 16,
+        }
     }
 
     fn test_tag_index() -> TagIndex {
@@ -1272,19 +1334,25 @@ mod test {
             .unwrap()
             .unwrap();
         assert_eq!(loc.blob_path(), &PathBuf::from("d/dd4/dd4ce/dd4ce38e"));
-        assert_eq!(loc.position.offset, 0);
-        assert_eq!(loc.position.size, 4096);
-        // v2 blob location: compressed_end is None.
-        assert_eq!(loc.compressed_end, None);
+        assert_eq!(loc.payload_offset, 0);
+        assert_eq!(loc.stored_len, 4096);
+        assert_eq!(loc.codec, 0);
+        assert_eq!(
+            store
+                .get_blob_header(Path::new("d/dd4/dd4ce/dd4ce38e"))
+                .unwrap(),
+            Some(test_blob_header())
+        );
 
         let loc2 = store
             .get_blob_location(&Hash::from(HASH_B))
             .unwrap()
             .unwrap();
-        assert_eq!(loc2.position.offset, 4096);
-        assert_eq!(loc2.position.size, 4096);
-        // v3 blob location: compressed_end round-trips through redb.
-        assert_eq!(loc2.compressed_end, Some(8000));
+        assert_eq!(loc2.payload_offset, 4096);
+        assert_eq!(loc2.stored_len, 8000);
+        assert_eq!(loc2.raw_len, 8192);
+        // The zstd codec byte round-trips through redb.
+        assert_eq!(loc2.codec, 1);
 
         assert!(store
             .get_blob_location(&Hash::from("1e20deadbeef"))
@@ -1518,7 +1586,7 @@ mod test {
     }
 
     #[test]
-    fn dump_to_indexes_preserves_compressed_end() {
+    fn dump_to_indexes_preserves_extents_and_headers() {
         let tmp = tempfile::tempdir().unwrap();
         let store = RedbStore::open(&tmp.path().join("dump.redb")).unwrap();
 
@@ -1531,16 +1599,24 @@ mod test {
         let (dumped_plain, dumped_blob, _) = store.dump_to_indexes().unwrap();
 
         // The dumped blob index should have both chunk locations with
-        // their compressed_end values intact.
+        // their extents intact.
         let loc_a = dumped_blob
             .get_block_location_ref(&Hash::from(HASH_A))
             .unwrap();
-        assert_eq!(loc_a.compressed_end, None);
+        assert_eq!(loc_a.payload_offset, 0);
+        assert_eq!(loc_a.codec, 0);
 
         let loc_b = dumped_blob
             .get_block_location_ref(&Hash::from(HASH_B))
             .unwrap();
-        assert_eq!(loc_b.compressed_end, Some(8000));
+        assert_eq!(loc_b.payload_offset, 4096);
+        assert_eq!(loc_b.codec, 1);
+        assert_eq!(
+            dumped_blob
+                .blob_headers
+                .get(Path::new("d/dd4/dd4ce/dd4ce38e")),
+            Some(&test_blob_header())
+        );
 
         // Plain index should round-trip too.
         assert_eq!(dumped_plain.files.len(), 2);
@@ -1716,10 +1792,7 @@ mod test {
             &Hash::from(HASH_A),
             &BlobBlockLocation::new(
                 PathBuf::from("d/dd4/dd4ce/dd4ce38e"),
-                Position {
-                    offset: 0,
-                    size: 4096,
-                },
+                &test_toc_entry(HASH_A, 0, 4096, 0),
             ),
         );
 
@@ -1776,6 +1849,13 @@ mod test {
             offset: 0,
             size: 4096,
         };
+        let toc_entry = TocEntry {
+            chunk_hash: Hash::from(HASH_A),
+            payload_offset: 0,
+            stored_len: 4096,
+            raw_len: 4096,
+            codec: 0,
+        };
 
         // Old FileRef owns path "key"; chunk X is its sole chunk.
         let old_fileref = FileRef {
@@ -1795,7 +1875,7 @@ mod test {
         let mut blob = BlobIndex::default();
         blob.add_chunk_location(
             &chunk_x,
-            &BlobBlockLocation::new(blob_x.clone(), pos.clone()),
+            &BlobBlockLocation::new(blob_x.clone(), &toc_entry),
         );
 
         store
@@ -1826,8 +1906,9 @@ mod test {
                 "key",
                 &[(
                     chunk_z.clone(),
-                    BlobBlockLocation::new(blob_z.clone(), pos.clone()),
+                    BlobBlockLocation::new(blob_z.clone(), &toc_entry),
                 )],
+                &HashMap::new(),
                 &[(chunk_z.clone(), new_file.clone(), pos.clone())],
             )
             .unwrap();
@@ -1885,6 +1966,13 @@ mod test {
             offset: 0,
             size: 4096,
         };
+        let toc_entry = TocEntry {
+            chunk_hash: Hash::from(HASH_A),
+            payload_offset: 0,
+            stored_len: 4096,
+            raw_len: 4096,
+            codec: 0,
+        };
 
         // Old FileRef owns two paths: "key" (being overwritten) and
         // "backup" (kept). chunk X is its sole chunk.
@@ -1903,7 +1991,7 @@ mod test {
         plain.blocks.insert(chunk_x.clone(), blockref_x);
 
         let mut blob = BlobIndex::default();
-        blob.add_chunk_location(&chunk_x, &BlobBlockLocation::new(blob_x, pos.clone()));
+        blob.add_chunk_location(&chunk_x, &BlobBlockLocation::new(blob_x, &toc_entry));
 
         store
             .populate_from_indexes(&plain, &blob, &TagIndex::new())
@@ -1922,7 +2010,8 @@ mod test {
                 &new_file,
                 &new_fileref,
                 "key",
-                &[(chunk_z.clone(), BlobBlockLocation::new(blob_z, pos.clone()))],
+                &[(chunk_z.clone(), BlobBlockLocation::new(blob_z, &toc_entry))],
+                &HashMap::new(),
                 &[(chunk_z.clone(), new_file.clone(), pos.clone())],
             )
             .unwrap();
@@ -2028,6 +2117,7 @@ mod test {
             &fileref,
             "new/path.txt",
             &[],
+            &HashMap::new(),
             &[(
                 Hash::from(HASH_A),
                 Hash::from(HASH_FILE1),
@@ -2110,9 +2200,12 @@ mod test {
             &chunk_hash,
             &BlobBlockLocation::new(
                 PathBuf::from(format!("d/{}", label)),
-                Position {
-                    offset: 0,
-                    size: 4096,
+                &TocEntry {
+                    chunk_hash: chunk_hash.clone(),
+                    payload_offset: 0,
+                    stored_len: 4096,
+                    raw_len: 4096,
+                    codec: 0,
                 },
             ),
         );
@@ -2277,6 +2370,13 @@ mod test {
             offset: 0,
             size: 4096,
         };
+        let toc_entry = TocEntry {
+            chunk_hash: chunk_hash.clone(),
+            payload_offset: 0,
+            stored_len: 4096,
+            raw_len: 4096,
+            codec: 0,
+        };
         store
             .put_object(
                 &file_hash,
@@ -2284,8 +2384,9 @@ mod test {
                 "docs/readme.txt",
                 &[(
                     chunk_hash.clone(),
-                    BlobBlockLocation::new(PathBuf::from("d/dd4/dd4ce/dd4ce38e"), position.clone()),
+                    BlobBlockLocation::new(PathBuf::from("d/dd4/dd4ce/dd4ce38e"), &toc_entry),
                 )],
+                &HashMap::new(),
                 &[(chunk_hash, file_hash.clone(), position)],
             )
             .unwrap();
@@ -2349,10 +2450,7 @@ mod test {
             &chunk_hash,
             &BlobBlockLocation::new(
                 PathBuf::from("d/dd4/dd4ce/dd4ce38e"),
-                Position {
-                    offset: 0,
-                    size: 4096,
-                },
+                &test_toc_entry(HASH_A, 0, 4096, 0),
             ),
         );
 
