@@ -15,6 +15,18 @@ use base64::Engine;
 use crate::agent::paths::AgentPaths;
 use crate::error::{BluError, Result};
 
+/// Read timeout for ordinary agent requests.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Read timeout for unlock requests.
+///
+/// An unlock loads the passphrase-encrypted identity, which derives its key
+/// with scrypt at the work factor stored in the file header, bounded by
+/// [`crate::age::MAX_SCRYPT_WORK_FACTOR`]. Unoptimized debug builds and slow
+/// CPUs can take minutes for that work, so unlocks get their own generous
+/// bound instead of failing with a spurious socket timeout.
+const UNLOCK_READ_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Client for the blu agent daemon.
 pub struct AgentClient {
     paths: AgentPaths,
@@ -58,6 +70,20 @@ impl AgentClient {
     /// convenience methods (unlock, lock, encrypt, decrypt) instead
     /// of calling this directly.
     pub fn request(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        self.request_with_timeout(method, params, DEFAULT_READ_TIMEOUT)
+    }
+
+    /// Send a JSON-RPC request, waiting at most `read_timeout` for the
+    /// response.
+    ///
+    /// Methods whose runtime scales with crypto work (unlock) pass a
+    /// longer timeout than the default.
+    fn request_with_timeout(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        read_timeout: Duration,
+    ) -> Result<serde_json::Value> {
         let request = serde_json::json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -73,7 +99,7 @@ impl AgentClient {
             ))
         })?;
 
-        stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+        stream.set_read_timeout(Some(read_timeout)).ok();
         stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
 
         let body = serde_json::to_vec(&request)?;
@@ -136,11 +162,12 @@ impl AgentClient {
     /// The agent resolves the global identity file (`identity.age`)
     /// itself. Returns the public key on success.
     pub fn unlock(&self, passphrase: &str) -> Result<String> {
-        let resp = self.request(
+        let resp = self.request_with_timeout(
             "unlock",
             serde_json::json!({
                 "passphrase": passphrase,
             }),
+            UNLOCK_READ_TIMEOUT,
         )?;
 
         let public_key = resp["result"]["public_key"]
@@ -353,5 +380,67 @@ mod test {
         let paths = AgentPaths::from_base(tmp.path());
         let client = AgentClient::with_paths(paths);
         assert!(!client.is_running());
+    }
+
+    /// Serve exactly one framed JSON-RPC request, replying only after
+    /// `delay`. Used to prove the per-request read timeout is honored.
+    fn start_slow_server(delay: Duration) -> (AgentClient, std::thread::JoinHandle<()>) {
+        let tmp = tempdir().unwrap();
+        let tmp_path = tmp.keep();
+        let paths = AgentPaths::from_base(&tmp_path);
+        std::fs::create_dir_all(paths.socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&paths.socket).unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).unwrap();
+            let mut request = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+            stream.read_exact(&mut request).unwrap();
+
+            std::thread::sleep(delay);
+
+            let body = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "result": { "ok": true },
+                "id": 1
+            }))
+            .unwrap();
+            stream
+                .write_all(&(body.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&body).unwrap();
+            stream.flush().unwrap();
+        });
+
+        (AgentClient::with_paths(paths), handle)
+    }
+
+    #[test]
+    fn request_with_timeout_honors_read_timeout() {
+        assert!(
+            UNLOCK_READ_TIMEOUT > DEFAULT_READ_TIMEOUT,
+            "unlock must be allowed more time than ordinary requests"
+        );
+
+        // A reply slower than the timeout fails.
+        let (client, handle) = start_slow_server(Duration::from_millis(150));
+        let err = client
+            .request_with_timeout("status", serde_json::json!({}), Duration::from_millis(50))
+            .unwrap_err();
+        assert!(
+            matches!(err, BluError::Internal(_)),
+            "expected a timeout error, got {err:?}"
+        );
+        // The server thread may still be writing to a closed socket.
+        let _ = handle.join();
+
+        // The same reply within a longer timeout succeeds.
+        let (client, handle) = start_slow_server(Duration::from_millis(150));
+        let resp = client
+            .request_with_timeout("status", serde_json::json!({}), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(resp["result"]["ok"], true);
+        handle.join().unwrap();
     }
 }

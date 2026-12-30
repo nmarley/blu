@@ -83,7 +83,10 @@ pub fn load_pq_seed<P: AsRef<Path>>(path: P, passphrase: Option<&str>) -> Result
 
     let content = if is_encrypted {
         let pass = passphrase.ok_or(BluError::PassphraseRequired)?;
-        let decrypted = passphrase_decrypt(&data, pass).map_err(|_| BluError::WrongPassphrase)?;
+        // Propagate the real error: a wrong passphrase arrives as
+        // `WrongPassphrase`, while excessive work factors, corrupt headers,
+        // and payload failures keep their own detail.
+        let decrypted = passphrase_decrypt(&data, pass)?;
         String::from_utf8(decrypted).map_err(|e| BluError::InvalidKeyFormat(e.to_string()))?
     } else {
         String::from_utf8(data).map_err(|e| BluError::InvalidKeyFormat(e.to_string()))?
@@ -150,11 +153,28 @@ mod test {
         assert!(result.is_err());
 
         // Should fail with wrong passphrase
-        let result = load_pq_seed(&path, Some("wrong"));
-        assert!(result.is_err());
+        match load_pq_seed(&path, Some("wrong")) {
+            Err(BluError::WrongPassphrase) => {}
+            other => panic!("expected WrongPassphrase, got {other:?}"),
+        }
 
         // Should succeed with correct passphrase
         let loaded = load_pq_seed(&path, Some(passphrase)).unwrap();
         assert_eq!(seed.as_bytes(), loaded.as_bytes());
+    }
+
+    #[test]
+    fn load_pq_seed_corrupt_encrypted_data_is_not_wrong_passphrase() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("corrupt.key");
+
+        // The age marker makes `load_pq_seed` take the decrypt path, but the
+        // rest is not a valid age file.
+        fs::write(&path, b"age-encryption.org/v1\nnot a real age file\n").unwrap();
+
+        match load_pq_seed(&path, Some("any-passphrase")) {
+            Err(BluError::DecryptionFailed(_)) => {}
+            other => panic!("expected DecryptionFailed, got {other:?}"),
+        }
     }
 }
