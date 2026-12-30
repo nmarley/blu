@@ -27,17 +27,18 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::blob::{BlobBuffer, BlobIndex, EncBlobReader};
+use crate::blob::{BlobBuffer, EncBlobReader};
 use crate::block::{ChunkMeta, FileRef, DEFAULT_CHUNK_SIZE};
+use crate::catalog::store::RedbStore;
+use crate::catalog::sync;
+use crate::catalog::BlobIndex;
 use crate::cli::helpers::{init_backend, load_config_and_keys, LoadOptions};
 use crate::config::Config;
 use crate::dek_provider::DekProvider;
 use crate::error::BluError;
 use crate::hash::{Hash, StreamingHash};
 use crate::io::Position;
-use crate::serve::index_sync;
 use crate::serve::preflight::{self, PreflightCache};
-use crate::serve::redb_store::RedbStore;
 use crate::serve::s3xml;
 use crate::storage::BackendKind;
 
@@ -191,7 +192,7 @@ pub async fn serve(bind_addr: Option<String>, cache_blobs: Option<usize>) -> Res
     let sync_ready = ready.clone();
     tokio::spawn(async move {
         info!("syncing indexes from backend into local redb store");
-        match index_sync::sync_from_backend(cfg, keys, backend, cache_blobs).await {
+        match sync::sync_from_backend(cfg, keys, backend, cache_blobs).await {
             Ok((cfg, keys, backend, store, index_updated_at, blob_reader)) => {
                 let bucket_name = cfg
                     .basedir()
@@ -502,7 +503,7 @@ async fn delete_file_cascade(
     state: &ServeState,
     file_hash: &crate::hash::Hash,
     path: &str,
-) -> Result<crate::serve::redb_store::DeleteStats, BluError> {
+) -> Result<crate::catalog::store::DeleteStats, BluError> {
     let stats = state.redb.delete_object_index(file_hash, path)?;
     for blob_path in &stats.blobs_dead {
         debug!(
@@ -1192,7 +1193,7 @@ async fn put_object_inner_from_file(
     let mut f = tokio::fs::File::open(file).await?;
     let mut hasher = StreamingHash::new();
     let mut chunkmetas: Vec<ChunkMeta> = Vec::new();
-    let mut new_blob_locations: Vec<(Hash, crate::blob::BlobBlockLocation)> = Vec::new();
+    let mut new_blob_locations: Vec<(Hash, crate::catalog::BlobBlockLocation)> = Vec::new();
     let mut blob_buf = BlobBuffer::new(&state.backend, state.keys.clone());
     let mut req_blob_index = BlobIndex::new();
 
@@ -1731,8 +1732,9 @@ mod test {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::blob::{BlobIndex, EncBlobReader};
+    use crate::blob::EncBlobReader;
     use crate::block::{BlockRef, ChunkMeta, FileRef, PlainIndex};
+    use crate::catalog::BlobIndex;
     use crate::dek_provider::DekProvider;
     use crate::hash;
     use crate::hash::Hash;
@@ -5132,7 +5134,7 @@ mod test {
     /// `blu serve` startup sync does.
     async fn reopen_state(cfg: Config, keys: &DekProvider, backend: &BackendKind) -> ServeState {
         let (cfg, keys, backend, store, updated_at, blob_reader) =
-            index_sync::sync_from_backend(cfg, keys.clone(), backend.clone(), None)
+            sync::sync_from_backend(cfg, keys.clone(), backend.clone(), None)
                 .await
                 .unwrap();
         ServeState {

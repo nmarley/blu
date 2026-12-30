@@ -1,4 +1,7 @@
-//! Union-merge of plain and blob indexes for multi-device sync.
+//! Catalog types and index union-merge for multi-device sync.
+//!
+//! `BlobIndex` maps unencrypted chunk hashes to the encrypted blob files
+//! and positions within them; `BlobBlockLocation` is one such mapping.
 //!
 //! Content-addressed file and chunk maps are merged by hash. Same content
 //! hash on both sides keeps both path sets. Path conflicts (one path mapped
@@ -6,14 +9,221 @@
 //! Blob locations prefer the local entry when a chunk hash already exists.
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::PathBuf;
 
-use crate::blob::BlobIndex;
-use crate::block::BlockRef;
-use crate::block::{FileRef, PlainIndex, CURRENT_INDEX_VERSION};
+use serde::{Deserialize, Serialize};
+
+use crate::block::{BlockRef, FileRef, PlainIndex, CURRENT_INDEX_VERSION};
+use crate::compression::{compress, decompress};
 use crate::error::BluError;
 use crate::hash::Hash;
+use crate::io::{gen_std_enc_serde, Position};
 use crate::tag::TagIndex;
+
+/// the default on-disk filename for the blob index
+pub const BLOB_INDEX_FILENAME: &str = "blob_index.dat";
+
+/// BlobBlockLocation is a path to a blob file and a position (offset/size)
+#[derive(Debug, PartialEq, Serialize, Deserialize, Clone, Eq)]
+pub struct BlobBlockLocation {
+    pub(crate) path: PathBuf,
+    // TODO: not pub
+    /// Blah blah make this private again
+    pub position: Position,
+    /// The compressed-stream offset where this chunk's bytes end,
+    /// used by the v3 segmented reader to compute which segment prefix
+    /// to fetch. `None` means the chunk lives in a v2 blob (whole-blob
+    /// fetch, no prefix optimization).
+    #[serde(default)]
+    pub compressed_end: Option<u64>,
+}
+
+impl BlobBlockLocation {
+    /// Create a new BlobBlockLocation with the given blob path and
+    /// position within the decompressed blob.
+    pub fn new(path: PathBuf, position: Position) -> Self {
+        Self {
+            path,
+            position,
+            compressed_end: None,
+        }
+    }
+
+    /// Create a new BlobBlockLocation with a compressed-end offset,
+    /// used by the v3 segmented write path.
+    pub fn new_v3(path: PathBuf, position: Position, compressed_end: u64) -> Self {
+        Self {
+            path,
+            position,
+            compressed_end: Some(compressed_end),
+        }
+    }
+
+    /// Returns the path to the blob file containing this block.
+    pub fn blob_path(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+// NOTE: path should not have .blu or .blu/data in it
+// BlobBlockLocation {
+//     path: "./.blu/data/9/93c/93c98/93c982e79bcd6d4b32c24af6c4b88c9f9483ab88363a7bd2ae5a1b6da83af1c9163696d946de18ee10510563d3d42e20c52d5b78044a08929ecd2d756d8816d0",
+//     position: Position {
+//         offset: 524288,
+//         size: 524288,
+//     },
+// }
+
+/// BlobIndex maps the unencrypted chunk hashes to the encrypted blob files and positions within.
+#[derive(Debug, PartialEq, Serialize, Deserialize, Clone, Default, Eq)]
+pub struct BlobIndex {
+    // TODO: not pub
+    /// map the hash of a chunk to the location of the data on disk (within the
+    /// blob)
+    pub map: HashMap<Hash, BlobBlockLocation>,
+    // TODO: not pub
+    /// blob path => set of chunk hashes for chunks contained within the blob
+    pub path_index: HashMap<PathBuf, HashSet<Hash>>,
+    // TODO: not pub
+    /// A set of paths to delete from storage backend, which have been removed
+    /// from the map and path_index already
+    #[serde(default)]
+    pub paths_to_delete: HashSet<PathBuf>,
+    /// Blob paths that still contain live chunks but have had at least one
+    /// chunk removed. These are candidates for repacking by `defrag-blobs`
+    /// or `rm --scrub`.
+    #[serde(default)]
+    pub paths_to_repack: HashSet<PathBuf>,
+    /// Blob paths whose last live chunk is gone and whose ciphertext must
+    /// disappear once the catalog that no longer references them has been
+    /// published. Unlike `paths_to_delete`, entries here are durable: they
+    /// survive a local drain, a restart, and a merge, so a concurrent peer
+    /// cannot resurrect a chunk in a blob that is being retired. A path is
+    /// only removed once a peer demonstrably still needs it.
+    #[serde(default)]
+    pub retired_blobs: HashSet<PathBuf>,
+}
+
+impl BlobIndex {
+    /// Create a new BlobIndex
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            path_index: HashMap::new(),
+            paths_to_delete: HashSet::new(),
+            paths_to_repack: HashSet::new(),
+            retired_blobs: HashSet::new(),
+        }
+    }
+
+    /// Add a chunk location to the index. This should be done after a blob is written to disk.
+    ///
+    /// Generally the blob buffer will do this in the add_chunk and finalize methods.
+    pub fn add_chunk_location(&mut self, chunk_hash: &Hash, location: &BlobBlockLocation) {
+        // insert into chunk -> location map
+        self.map.insert(chunk_hash.clone(), location.clone());
+        // add to path index (for tracking which chunks are in which blobs)
+        let entry = self.path_index.entry(location.path.clone()).or_default();
+        entry.insert(chunk_hash.clone());
+    }
+
+    /// Delete a chunk from the index.
+    ///
+    /// Removes the chunk from both the chunk-to-location map and the
+    /// path index. When the last live chunk in a blob is removed, the
+    /// blob path is recorded in `retired_blobs` (the durable record that
+    /// travels with the catalog) and in `paths_to_delete` so the caller
+    /// can delete it from the storage backend once the catalog is
+    /// published. Partially-dead blobs (still containing other live
+    /// chunks) are left for defrag to repack.
+    pub fn delete_chunk(&mut self, chunk_hash: &Hash) -> Result<(), BluError> {
+        let location = self
+            .map
+            .get(chunk_hash)
+            .ok_or_else(|| BluError::BlockNotFound {
+                hash: chunk_hash.to_string(),
+            })?;
+        let blob_path = location.path.clone();
+
+        // Remove from path index
+        let blob_fully_dead = match self.path_index.get_mut(&blob_path) {
+            Some(entry) => {
+                entry.remove(chunk_hash);
+                entry.is_empty()
+            }
+            None => false,
+        };
+        if blob_fully_dead {
+            self.path_index.remove(&blob_path);
+        }
+
+        self.map.remove(chunk_hash);
+
+        if blob_fully_dead {
+            // Every chunk is gone; mark for backend deletion and record
+            // the durable retirement that is pushed with the catalog.
+            self.paths_to_delete.insert(blob_path.clone());
+            self.retired_blobs.insert(blob_path.clone());
+            // No longer a repack candidate since it will be deleted.
+            self.paths_to_repack.remove(&blob_path);
+        } else {
+            // Still has live chunks; mark for repacking.
+            self.paths_to_repack.insert(blob_path);
+        }
+        Ok(())
+    }
+
+    /// Return whether the block is in the blob index or not.
+    ///
+    /// This is a good indication of if the block has been encrypted or not.
+    pub fn has_chunk(&self, chunk_hash: &Hash) -> bool {
+        self.map.contains_key(chunk_hash)
+    }
+
+    /// Get the location of the block within the blob.
+    pub fn get_block_location_ref(&self, block_hash: &Hash) -> Result<BlobBlockLocation, BluError> {
+        let location_ref = self
+            .map
+            .get(block_hash)
+            .ok_or_else(|| BluError::BlockNotFound {
+                hash: block_hash.to_string(),
+            })?;
+        Ok(location_ref.clone())
+    }
+
+    /// Drain the set of blob paths marked for backend deletion.
+    ///
+    /// Returns the paths and clears the set so they are not
+    /// double-processed on a subsequent call.
+    pub fn drain_paths_to_delete(&mut self) -> HashSet<PathBuf> {
+        std::mem::take(&mut self.paths_to_delete)
+    }
+
+    /// Drain the set of blob paths marked for repacking.
+    ///
+    /// Returns the paths and clears the set so they are not
+    /// double-processed on a subsequent call.
+    pub fn drain_paths_to_repack(&mut self) -> HashSet<PathBuf> {
+        std::mem::take(&mut self.paths_to_repack)
+    }
+
+    /// Get the count of encrypted files (not blocks) referenced by the blob index.
+    pub fn count_blob_files(&self) -> usize {
+        self.map
+            .values()
+            .map(|loc| &loc.path)
+            .collect::<HashSet<&PathBuf>>()
+            .len()
+    }
+
+    /// Get the count of encrypted blocks (not files) referenced by the blob index.
+    pub fn count_chunks_indexed(&self) -> usize {
+        self.map.len()
+    }
+}
+
+gen_std_enc_serde!(BlobIndex);
 
 /// A vault path that maps to more than one content hash after a merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,13 +475,299 @@ fn detect_path_conflicts(index: &PlainIndex) -> Vec<PathConflict> {
 
 #[cfg(test)]
 mod test {
-    use super::*;
-    use crate::blob::BlobBlockLocation;
-    use crate::block::ChunkMeta;
-    use crate::hash;
-    use crate::io::Position;
     use chrono::DateTime;
     use std::path::Path;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::blob::test_support::{
+        temp_local_backend, test_blobbuf, test_keys, CHUNK1, CHUNK2, CHUNK3,
+    };
+    use crate::blob::BlobBuffer;
+    use crate::block::ChunkMeta;
+    use crate::hash;
+    use crate::storage::{BackendKind, Local};
+
+    #[test]
+    fn blob_block_location_v2_cbor_back_compat() {
+        // Simulate deserializing a v2-era BlobBlockLocation that has no
+        // compressed_end field. The #[serde(default)] on compressed_end
+        // must make this load as None.
+        let v2_cbor: Vec<u8> = {
+            // Manually construct CBOR for a map with two fields: path
+            // and position. Using ciborium to serialize a two-field
+            // struct that matches the old layout.
+            #[derive(serde::Serialize)]
+            struct OldLocation {
+                path: PathBuf,
+                position: Position,
+            }
+            let old = OldLocation {
+                path: PathBuf::from("d/dd4/dd4ce/dd4ce38e"),
+                position: Position {
+                    offset: 0,
+                    size: 4096,
+                },
+            };
+            let mut buf = Vec::new();
+            ciborium::into_writer(&old, &mut buf).unwrap();
+            buf
+        };
+
+        let loc: BlobBlockLocation = ciborium::from_reader(&v2_cbor[..]).unwrap();
+        assert_eq!(loc.blob_path(), &PathBuf::from("d/dd4/dd4ce/dd4ce38e"));
+        assert_eq!(loc.position.offset, 0);
+        assert_eq!(loc.position.size, 4096);
+        assert_eq!(loc.compressed_end, None);
+    }
+
+    #[test]
+    fn blob_block_location_v3_round_trip() {
+        let loc = BlobBlockLocation::new_v3(
+            PathBuf::from("d/dd4/dd4ce/dd4ce38e"),
+            Position {
+                offset: 524288,
+                size: 524288,
+            },
+            1_000_000,
+        );
+
+        let mut buf = Vec::new();
+        ciborium::into_writer(&loc, &mut buf).unwrap();
+        let loc2: BlobBlockLocation = ciborium::from_reader(&buf[..]).unwrap();
+
+        assert_eq!(loc, loc2);
+        assert_eq!(loc2.compressed_end, Some(1_000_000));
+    }
+
+    #[test]
+    fn blob_index_v3_cbor_back_compat() {
+        // A blob index written before `paths_to_repack` and
+        // `retired_blobs` existed must still load: #[serde(default)] on
+        // both fields has to reconstruct them as empty sets.
+        #[derive(serde::Serialize)]
+        struct LegacyBlobIndex {
+            map: HashMap<Hash, BlobBlockLocation>,
+            path_index: HashMap<PathBuf, HashSet<Hash>>,
+            paths_to_delete: HashSet<PathBuf>,
+        }
+
+        let chunk =
+            Hash::from("1e20f318b25054669ac121aa0f51da7fae3415bc46ec1f80b6ccf7c60d1aaa62ea02");
+        let blob_path = PathBuf::from("d/dd4/dd4ce/dd4ce38e");
+        let location = BlobBlockLocation::new_v3(
+            blob_path.clone(),
+            Position {
+                offset: 0,
+                size: 4096,
+            },
+            4096,
+        );
+
+        let mut map = HashMap::new();
+        map.insert(chunk.clone(), location);
+        let mut path_index: HashMap<PathBuf, HashSet<Hash>> = HashMap::new();
+        path_index.insert(blob_path.clone(), HashSet::from([chunk.clone()]));
+        let mut paths_to_delete = HashSet::new();
+        paths_to_delete.insert(PathBuf::from("d/dead"));
+
+        let legacy = LegacyBlobIndex {
+            map,
+            path_index,
+            paths_to_delete: paths_to_delete.clone(),
+        };
+        let mut buf = Vec::new();
+        ciborium::into_writer(&legacy, &mut buf).unwrap();
+
+        let idx: BlobIndex = ciborium::from_reader(&buf[..]).unwrap();
+        assert_eq!(idx.count_chunks_indexed(), 1);
+        assert!(idx.has_chunk(&chunk));
+        assert!(idx.path_index.contains_key(&blob_path));
+        assert_eq!(idx.paths_to_delete, paths_to_delete);
+        assert!(idx.paths_to_repack.is_empty());
+        assert!(idx.retired_blobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_partial_keeps_blob_alive() {
+        let backend = temp_local_backend();
+        let (mut blob_buf, mut idx) = test_blobbuf(&backend).await;
+        blob_buf.finalize(&mut idx).await.unwrap();
+        assert_eq!(idx.count_chunks_indexed(), 3);
+        assert_eq!(idx.count_blob_files(), 1);
+
+        // Delete one of three chunks; blob should NOT be marked for deletion
+        idx.delete_chunk(&Hash::from(CHUNK1)).unwrap();
+        assert_eq!(idx.count_chunks_indexed(), 2);
+        assert!(idx.paths_to_delete.is_empty());
+        // Blob path still in path_index (for defrag to find later)
+        assert_eq!(idx.path_index.len(), 1);
+        // Partially-dead blob should be marked for repack
+        assert_eq!(idx.paths_to_repack.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_all_chunks_marks_blob_for_deletion() {
+        let backend = temp_local_backend();
+        let (mut blob_buf, mut idx) = test_blobbuf(&backend).await;
+        blob_buf.finalize(&mut idx).await.unwrap();
+        assert_eq!(idx.count_chunks_indexed(), 3);
+
+        // Delete all three chunks
+        idx.delete_chunk(&Hash::from(CHUNK1)).unwrap();
+        idx.delete_chunk(&Hash::from(CHUNK2)).unwrap();
+        idx.delete_chunk(&Hash::from(CHUNK3)).unwrap();
+
+        assert_eq!(idx.count_chunks_indexed(), 0);
+        assert!(idx.path_index.is_empty());
+        assert_eq!(idx.paths_to_delete.len(), 1);
+        // Fully-dead blob must NOT be in repack set
+        assert!(idx.paths_to_repack.is_empty());
+    }
+
+    #[tokio::test]
+    async fn drain_paths_to_delete_returns_and_clears() {
+        let backend = temp_local_backend();
+        let (mut blob_buf, mut idx) = test_blobbuf(&backend).await;
+        blob_buf.finalize(&mut idx).await.unwrap();
+
+        idx.delete_chunk(&Hash::from(CHUNK1)).unwrap();
+        idx.delete_chunk(&Hash::from(CHUNK2)).unwrap();
+        idx.delete_chunk(&Hash::from(CHUNK3)).unwrap();
+        assert_eq!(idx.paths_to_delete.len(), 1);
+
+        let drained = idx.drain_paths_to_delete();
+        assert_eq!(drained.len(), 1);
+        assert!(idx.paths_to_delete.is_empty());
+
+        // Second drain returns empty
+        let drained2 = idx.drain_paths_to_delete();
+        assert!(drained2.is_empty());
+    }
+
+    #[tokio::test]
+    async fn drain_paths_to_repack_returns_and_clears() {
+        let backend = temp_local_backend();
+        let (mut blob_buf, mut idx) = test_blobbuf(&backend).await;
+        blob_buf.finalize(&mut idx).await.unwrap();
+
+        // Partial delete: one chunk removed, blob still alive
+        idx.delete_chunk(&Hash::from(CHUNK1)).unwrap();
+        assert_eq!(idx.paths_to_repack.len(), 1);
+
+        let drained = idx.drain_paths_to_repack();
+        assert_eq!(drained.len(), 1);
+        assert!(idx.paths_to_repack.is_empty());
+
+        // Second drain returns empty
+        let drained2 = idx.drain_paths_to_repack();
+        assert!(drained2.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repack_cleared_when_blob_fully_dead() {
+        let backend = temp_local_backend();
+        let (mut blob_buf, mut idx) = test_blobbuf(&backend).await;
+        blob_buf.finalize(&mut idx).await.unwrap();
+
+        // First delete: partial, blob enters repack set
+        idx.delete_chunk(&Hash::from(CHUNK1)).unwrap();
+        assert_eq!(idx.paths_to_repack.len(), 1);
+
+        // Second delete: still partial
+        idx.delete_chunk(&Hash::from(CHUNK2)).unwrap();
+        assert_eq!(idx.paths_to_repack.len(), 1);
+
+        // Third delete: fully dead, moved from repack to delete
+        idx.delete_chunk(&Hash::from(CHUNK3)).unwrap();
+        assert!(idx.paths_to_repack.is_empty());
+        assert_eq!(idx.paths_to_delete.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_nonexistent_chunk_errors() {
+        let idx = BlobIndex::new();
+        let fake = Hash::from("1e20deadbeef");
+        let result = idx.clone().delete_chunk(&fake);
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn delete_across_multiple_blobs() {
+        // Use small capacity to force multiple blob files
+        let datadir = tempdir().unwrap();
+        let backend = BackendKind::Local(Local::new(&datadir));
+        let keys = test_keys();
+        let mut idx = BlobIndex::new();
+        let mut blob_buf = BlobBuffer::with_capacity(&backend, keys, 3);
+
+        let chunks: Vec<Vec<u8>> = vec![
+            vec![0x0b, 0x0a, 0x00],
+            vec![0xde, 0xad, 0xbe, 0xef],
+            vec![0xde, 0xad, 0xbe, 0xef, 0xbe, 0xef, 0x2e, 0xad],
+        ];
+        for v in &chunks {
+            blob_buf.add_chunk(v, &mut idx).await.unwrap();
+        }
+        blob_buf.finalize(&mut idx).await.unwrap();
+
+        let blob_count = idx.count_blob_files();
+        assert!(
+            blob_count > 1,
+            "expected multiple blobs, got {}",
+            blob_count
+        );
+
+        // Delete all chunks from only the first blob's chunk
+        let chunk1 = Hash::from(CHUNK1);
+        let blob1_path = idx
+            .get_block_location_ref(&chunk1)
+            .unwrap()
+            .blob_path()
+            .clone();
+        idx.delete_chunk(&chunk1).unwrap();
+
+        // First blob should be marked for deletion (it only had one chunk)
+        if idx.paths_to_delete.contains(&blob1_path) {
+            // Other blobs should still be alive
+            assert!(idx.count_chunks_indexed() > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_cascade_with_backend_deletion() {
+        let datadir = tempdir().unwrap();
+        let backend = BackendKind::Local(Local::new(&datadir));
+        let (mut blob_buf, mut idx) = test_blobbuf(&backend).await;
+        blob_buf.finalize(&mut idx).await.unwrap();
+
+        // Verify blob file exists on disk
+        let chunk1 = Hash::from(CHUNK1);
+        let blob_path = idx
+            .get_block_location_ref(&chunk1)
+            .unwrap()
+            .blob_path()
+            .clone();
+        assert!(backend.exists(&blob_path).await.unwrap());
+
+        // Delete all chunks
+        idx.delete_chunk(&Hash::from(CHUNK1)).unwrap();
+        idx.delete_chunk(&Hash::from(CHUNK2)).unwrap();
+        idx.delete_chunk(&Hash::from(CHUNK3)).unwrap();
+
+        // Drain and delete from backend
+        let dead_paths = idx.drain_paths_to_delete();
+        assert_eq!(dead_paths.len(), 1);
+        for path in &dead_paths {
+            backend.delete(path).await.unwrap();
+        }
+
+        // Verify blob file is gone from disk
+        assert!(!backend.exists(&blob_path).await.unwrap());
+        assert_eq!(idx.count_chunks_indexed(), 0);
+        assert!(idx.path_index.is_empty());
+        assert!(idx.paths_to_delete.is_empty());
+    }
 
     fn h(label: &str) -> Hash {
         Hash::from(hash::multihash(label.as_bytes()).to_bytes())

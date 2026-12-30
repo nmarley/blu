@@ -893,8 +893,8 @@ fn leftover_parts(root: &Path) -> Vec<PathBuf> {
 /// keeping the same bounded concurrency budget.
 #[tokio::test]
 async fn mock_slow_link_restore_end_to_end() {
-    use crate::blob::{BlobBlockLocation, BlobIndex};
     use crate::block::{ChunkMeta, FileRef, PlainIndex};
+    use crate::catalog::{BlobBlockLocation, BlobIndex};
     use crate::compression::compress_with_progress;
     use crate::dek_provider::{encrypt_envelope_segmented, DekProvider};
     use crate::io::Position;

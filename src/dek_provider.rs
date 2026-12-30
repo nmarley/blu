@@ -13,11 +13,11 @@
 //!   socket. Key material never leaves the daemon process.
 
 use crate::agent::AgentClient;
+use crate::blob::format;
 use crate::error::{BluError, Result};
 use crate::keys::dek::{Dek, SegmentAad, TAG_SIZE};
 use crate::keys::kek::Kek;
 use crate::v2format::{self, FileType};
-use crate::v3format;
 
 /// Provides DEK wrapping and unwrapping using the vault's KEK.
 ///
@@ -249,7 +249,7 @@ pub fn encrypt_envelope_segmented(
             segment_count, per_segment
         ))
     })?;
-    let total_len = v3format::header_size_for(wrapped_dek_len)
+    let total_len = format::header_size_for(wrapped_dek_len)
         .checked_add(segments_len)
         .ok_or_else(|| {
             BluError::EncryptionFailed(format!(
@@ -265,7 +265,7 @@ pub fn encrypt_envelope_segmented(
     };
 
     let mut output = Vec::with_capacity(total_len);
-    v3format::write_header(
+    format::write_header(
         &mut output,
         kek_version,
         &wrapped_dek,
@@ -299,7 +299,7 @@ pub fn encrypt_envelope_segmented(
 /// authentication failure, while a header that is internally consistent
 /// but too long surfaces as a clean error.
 pub fn decrypt_v3_segments_into<F>(
-    header: &v3format::V3Header,
+    header: &format::V3Header,
     start_seg: u32,
     end_seg: u32,
     segment_bytes: &[u8],
@@ -403,7 +403,7 @@ pub fn decrypt_envelope_segmented_prefix(
     up_to_seg: u32,
     keys: &DekProvider,
 ) -> Result<Vec<u8>> {
-    let (header, payload_offset) = v3format::read_header(data)?;
+    let (header, payload_offset) = format::read_header(data)?;
 
     if up_to_seg >= header.segment_count {
         return Err(BluError::DecryptionFailed(format!(
@@ -582,9 +582,9 @@ mod test {
         let segment_size = 4096usize;
         let blob = encrypt_envelope_segmented(&compressed, segment_size, &keys).unwrap();
 
-        assert!(crate::v3format::is_v3(&blob));
+        assert!(crate::blob::format::is_v3(&blob));
 
-        let (header, _) = crate::v3format::read_header(&blob).unwrap();
+        let (header, _) = crate::blob::format::read_header(&blob).unwrap();
         let last_seg = header.segment_count - 1;
 
         // Full read (up to the last segment) returns the whole input.
@@ -595,7 +595,7 @@ mod test {
     /// Decrypt every segment of `blob` and return the reconstructed
     /// compressed stream.
     fn decrypt_all(keys: &DekProvider, blob: &[u8]) -> Vec<u8> {
-        let (header, payload_offset) = v3format::read_header(blob).unwrap();
+        let (header, payload_offset) = format::read_header(blob).unwrap();
         let mut decoded = Vec::new();
         decrypt_v3_segments_into(
             &header,
@@ -631,7 +631,7 @@ mod test {
 
         for compressed in cases {
             let blob = encrypt_envelope_segmented(&compressed, segment_size, &keys).unwrap();
-            assert!(v3format::is_v3(&blob));
+            assert!(format::is_v3(&blob));
             assert_eq!(
                 blob.capacity(),
                 blob.len(),
@@ -639,7 +639,7 @@ mod test {
                 compressed.len()
             );
 
-            let (header, _) = v3format::read_header(&blob).unwrap();
+            let (header, _) = format::read_header(&blob).unwrap();
             assert_eq!(header.segment_size as usize, segment_size);
             assert_eq!(header.plaintext_len, compressed.len() as u64);
             assert_eq!(
@@ -696,7 +696,7 @@ mod test {
                 stats.alloc_count
             );
 
-            let (header, _) = v3format::read_header(&blob).unwrap();
+            let (header, _) = format::read_header(&blob).unwrap();
             assert_eq!(header.segment_size as usize, segment_size);
             assert_eq!(header.total_size(), blob.len());
             assert_eq!(decrypt_all(&keys, &blob), compressed);
@@ -747,7 +747,7 @@ mod test {
         let segment_size = 1024usize;
         let blob = encrypt_envelope_segmented(&compressed, segment_size, &keys).unwrap();
 
-        let (header, _) = crate::v3format::read_header(&blob).unwrap();
+        let (header, _) = crate::blob::format::read_header(&blob).unwrap();
         assert!(header.segment_count > 1, "test needs multiple segments");
 
         // Decrypt just the first segment: the decoded bytes must be a
@@ -774,7 +774,7 @@ mod test {
         let (compressed, _) = compress_with_progress(&data, &[data.len()]).unwrap();
         let blob = encrypt_envelope_segmented(&compressed, 4096, &keys_write).unwrap();
 
-        let (header, _) = crate::v3format::read_header(&blob).unwrap();
+        let (header, _) = crate::blob::format::read_header(&blob).unwrap();
         let result = decrypt_envelope_segmented_prefix(&blob, header.segment_count - 1, &keys_read);
         assert!(result.is_err());
     }
@@ -792,7 +792,7 @@ mod test {
 
         // Flip a byte inside the first segment's ciphertext (past the
         // header).
-        let (header, offset) = crate::v3format::read_header(&blob).unwrap();
+        let (header, offset) = crate::blob::format::read_header(&blob).unwrap();
         let _ = header;
         blob[offset + 5] ^= 0xFF;
 
@@ -811,7 +811,7 @@ mod test {
         let (compressed, _) = compress_with_progress(&data, &[data.len()]).unwrap();
         let blob = encrypt_envelope_segmented(&compressed, 4096, &keys).unwrap();
 
-        let (header, _) = crate::v3format::read_header(&blob).unwrap();
+        let (header, _) = crate::blob::format::read_header(&blob).unwrap();
         // Ask for one past the last segment.
         let result = decrypt_envelope_segmented_prefix(&blob, header.segment_count, &keys);
         assert!(result.is_err());
@@ -837,7 +837,7 @@ mod test {
         let (compressed, _) = compress_with_progress(&data, &[data.len()]).unwrap();
         let mut blob = encrypt_envelope_segmented(&compressed, 4096, &keys).unwrap();
 
-        let (header, _) = crate::v3format::read_header(&blob).unwrap();
+        let (header, _) = crate::blob::format::read_header(&blob).unwrap();
         assert!(header.segment_count > 1, "test needs multiple segments");
 
         // Locate the segment_count field in the header tail and
@@ -853,7 +853,7 @@ mod test {
         let tampered_sc = sc - 1;
         blob[sc_offset..sc_offset + 4].copy_from_slice(&tampered_sc.to_le_bytes());
 
-        let (tampered_header, _) = crate::v3format::read_header(&blob).unwrap();
+        let (tampered_header, _) = crate::blob::format::read_header(&blob).unwrap();
         let result =
             decrypt_envelope_segmented_prefix(&blob, tampered_header.segment_count - 1, &keys);
         assert!(result.is_err());
@@ -878,7 +878,7 @@ mod test {
 
         // Locate the plaintext_len field in the header tail and bump it
         // so the AAD no longer matches.
-        let (header, _) = crate::v3format::read_header(&blob).unwrap();
+        let (header, _) = crate::blob::format::read_header(&blob).unwrap();
         let shared = 4 + 2 + 2 + 4 + header.wrapped_dek.len();
         let pl_offset = shared + 8;
         let pl = u64::from_le_bytes([
@@ -894,7 +894,7 @@ mod test {
         let tampered_pl = pl + 1;
         blob[pl_offset..pl_offset + 8].copy_from_slice(&tampered_pl.to_le_bytes());
 
-        let (tampered_header, _) = crate::v3format::read_header(&blob).unwrap();
+        let (tampered_header, _) = crate::blob::format::read_header(&blob).unwrap();
         let result =
             decrypt_envelope_segmented_prefix(&blob, tampered_header.segment_count - 1, &keys);
         assert!(result.is_err());
@@ -908,8 +908,8 @@ mod test {
 
     #[test]
     fn segmented_oversized_plaintext_len_returns_clean_error() {
+        use crate::blob::format;
         use crate::compression::compress_with_progress;
-        use crate::v3format;
 
         let kek = Kek::generate();
         let keys = local_provider(&kek, 0);
@@ -949,7 +949,7 @@ mod test {
         }
 
         let mut blob = Vec::new();
-        v3format::write_v3(
+        format::write_v3(
             &mut blob,
             kek_version,
             &wrapped_dek,
@@ -960,7 +960,7 @@ mod test {
         )
         .unwrap();
 
-        let (header, _) = v3format::read_header(&blob).unwrap();
+        let (header, _) = format::read_header(&blob).unwrap();
         let result = decrypt_envelope_segmented_prefix(&blob, header.segment_count - 1, &keys);
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();

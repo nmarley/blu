@@ -212,6 +212,8 @@ pub mod agent;
 pub mod blob;
 /// block handles block-based indexing
 pub mod block;
+/// catalog owns the blob index, the redb store, and index sync
+pub mod catalog;
 /// cli is the cli and subcommands
 pub mod cli;
 /// helper functions for (de+)compression
@@ -228,8 +230,6 @@ pub mod format;
 pub mod hash;
 /// filesystem walking with `.bluignore` support
 pub mod ignore;
-/// union-merge of plain and blob indexes for multi-device sync
-pub mod index_merge;
 /// serialization + compression + encryption for indexes
 pub mod io;
 /// key management (generation, loading, storage)
@@ -252,5 +252,3 @@ pub mod thaw;
 pub mod user_paths;
 /// v2 file format: envelope encryption with KEK/DEK hierarchy
 pub mod v2format;
-/// v3 segmented AEAD blob format (fixed-size segments, prefix fetch)
-pub mod v3format;

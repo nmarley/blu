@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use crate::blob::BlobIndex;
 use crate::block::{FileRef, PlainIndex};
+use crate::catalog::BlobIndex;
 use crate::error::BluError;
 use crate::hash::{self, Hash, StreamingHash};
 use crate::storage;

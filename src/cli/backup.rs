@@ -247,7 +247,7 @@ fn plan_index_work(paths: &[String]) -> (u64, u64) {
 /// Count missing chunks and their plaintext sizes for the encrypt phase.
 fn plan_encrypt_work(
     plain_index: &crate::block::PlainIndex,
-    blob_index: &crate::blob::BlobIndex,
+    blob_index: &crate::catalog::BlobIndex,
 ) -> (u64, u64) {
     let mut chunks = 0u64;
     let mut bytes = 0u64;

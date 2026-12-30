@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::blob::{BlobIndex, BLOB_INDEX_FILENAME};
 use crate::block::{PlainIndex, INDEX_FILENAME};
+use crate::catalog::{
+    merge_blob_index, merge_plain_index, merge_tag_index, reconcile_peer_live_blobs, BlobIndex,
+    PathConflict, BLOB_INDEX_FILENAME,
+};
 use crate::dek_provider::DekProvider;
 use crate::error::{BluError, Result as BluResult};
-use crate::index_merge::{
-    merge_blob_index, merge_plain_index, merge_tag_index, reconcile_peer_live_blobs, PathConflict,
-};
 use crate::io::EncryptedSerializable;
 use crate::storage::{AmazonS3, BackendKind, Local, TransportConfig};
 use crate::tag::{TagIndex, TAG_INDEX_FILENAME};
@@ -1022,8 +1022,8 @@ impl Config {
 pub(crate) mod test {
     use super::backend::BackendConfig;
     use super::{sha256_digest, CatalogRemoteState, Config};
-    use crate::blob::BlobIndex;
     use crate::block::PlainIndex;
+    use crate::catalog::BlobIndex;
     use crate::tag::TagIndex;
     use std::fs;
 
@@ -1724,8 +1724,8 @@ pub(crate) mod test {
 
     #[tokio::test]
     async fn push_indexes_or_fail_remerges_after_remote_advance() {
+        use crate::catalog::merge_plain_index;
         use crate::cli::helpers::push_indexes_or_fail;
-        use crate::index_merge::merge_plain_index;
 
         let tmp = tempfile::tempdir().unwrap();
         let datadir = tmp.path().join("data");

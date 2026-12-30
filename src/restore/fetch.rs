@@ -18,13 +18,13 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::blob::format;
 use crate::compression::{decompress, IncrementalGzDecoder};
 use crate::dek_provider::{
     decrypt_envelope, decrypt_v3_segments_into, last_segment_for, DekProvider,
 };
 use crate::error::BluError;
 use crate::storage;
-use crate::v3format;
 
 /// Leading bytes probed to read a blob's format version and v3 header.
 ///
@@ -199,7 +199,7 @@ async fn fetch_blob_plaintext(
 
     let probe = read_range(backend, path, 0, V3_HEADER_PROBE_BYTES, tx).await?;
 
-    if v3format::peek_version(&probe) != Some(v3format::FORMAT_VERSION_V3) {
+    if format::peek_version(&probe) != Some(format::FORMAT_VERSION_V3) {
         // v2 (or an unreadable head): the whole box has to be read.
         let raw = read_whole_blob(backend, path, tx).await?;
         let fetched_bytes = probe.len() as u64 + raw.len() as u64;
@@ -248,7 +248,7 @@ async fn read_v3_header(
     path: &Path,
     mut probe: Vec<u8>,
     tx: &mpsc::Sender<WorkerMessage>,
-) -> Result<(v3format::V3Header, usize, Vec<u8>), BluError> {
+) -> Result<(format::V3Header, usize, Vec<u8>), BluError> {
     if let Some(len_field) = probe.get(8..12) {
         let wrapped_dek_len =
             u32::from_le_bytes([len_field[0], len_field[1], len_field[2], len_field[3]]) as usize;
@@ -284,7 +284,7 @@ async fn read_v3_header(
         }
     }
 
-    let (header, payload_offset) = v3format::read_header(&probe)?;
+    let (header, payload_offset) = format::read_header(&probe)?;
     Ok((header, payload_offset, probe))
 }
 
@@ -381,7 +381,7 @@ async fn decrypt_raw_blob(
 /// Out-of-band: `buffer` is moved into the blocking task and dropped there.
 async fn decrypt_v3_prefix(
     buffer: Vec<u8>,
-    header: v3format::V3Header,
+    header: format::V3Header,
     payload_offset: usize,
     up_to_seg: u32,
     keys: &DekProvider,
@@ -424,9 +424,9 @@ pub(super) fn decrypt_blob_to_plaintext(
     raw: &[u8],
     keys: &DekProvider,
 ) -> Result<Vec<u8>, BluError> {
-    match v3format::peek_version(raw) {
-        Some(v3format::FORMAT_VERSION_V3) => {
-            let (header, _) = v3format::read_header(raw)?;
+    match format::peek_version(raw) {
+        Some(format::FORMAT_VERSION_V3) => {
+            let (header, _) = format::read_header(raw)?;
             let last_seg = header.segment_count.saturating_sub(1);
             crate::dek_provider::decrypt_envelope_segmented_prefix(raw, last_seg, keys)
         }

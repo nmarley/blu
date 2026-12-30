@@ -34,11 +34,11 @@ use std::path::{Path, PathBuf};
 use chrono::Timelike;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
-use crate::blob::BlobBlockLocation;
-use crate::blob::BlobIndex;
 use crate::block::BlockRef;
 use crate::block::FileRef;
 use crate::block::PlainIndex;
+use crate::catalog::BlobBlockLocation;
+use crate::catalog::BlobIndex;
 use crate::error::BluError;
 use crate::hash::Hash;
 use crate::io::Position;
@@ -541,7 +541,7 @@ impl RedbStore {
     /// file_hash is not present or if the FileRef survives the path
     /// removal (non-empty `paths`).
     ///
-    /// [`DeleteStats`]: crate::serve::redb_store::DeleteStats
+    /// [`DeleteStats`]: crate::catalog::store::DeleteStats
     pub fn delete_object_index(
         &self,
         file_hash: &Hash,

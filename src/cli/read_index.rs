@@ -3,8 +3,8 @@ use std::fs;
 use crate::io::EncryptedSerializable;
 
 // index types
-use crate::blob::BlobIndex;
 use crate::block::PlainIndex;
+use crate::catalog::BlobIndex;
 use crate::tag::TagIndex;
 
 use crate::cli::clapargs::{IndexType, ReadIndexArgs};

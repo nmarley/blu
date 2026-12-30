@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crate::blob::format;
 use crate::blob::{delete_old_blobs, repack_blobs, rewrite_blobs};
 use crate::cli::clapargs::DefragBlobsArgs;
 use crate::cli::helpers::{init_backend, load_config_and_keys, push_indexes_or_fail, LoadOptions};
 use crate::error::BluError;
 use crate::storage::BackendKind;
-use crate::v3format;
 
 /// Repack partially-dead blobs, or (with `--upgrade-format`) rewrite
 /// all legacy v2 blobs into the v3 segmented format.
@@ -168,13 +168,13 @@ async fn delete_blobs_and_warn(backend: &BackendKind, paths: &[PathBuf]) -> usiz
 /// Reads only a small header prefix per blob to peek the version, so
 /// this is cheap even for large backends.
 async fn scan_v2_blobs(
-    blob_index: &crate::blob::BlobIndex,
+    blob_index: &crate::catalog::BlobIndex,
     backend: &BackendKind,
 ) -> Result<HashSet<PathBuf>, BluError> {
     let mut v2_blobs = HashSet::new();
     for blob_path in blob_index.path_index.keys() {
         let header = backend.read_range(blob_path, 0, 6).await?;
-        if v3format::peek_version(&header) == Some(2) {
+        if format::peek_version(&header) == Some(2) {
             v2_blobs.insert(blob_path.clone());
         }
     }

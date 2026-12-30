@@ -17,10 +17,10 @@
 use chrono::NaiveDateTime;
 
 use crate::blob::{EncBlobReader, BLOB_CACHE_CAPACITY};
+use crate::catalog::store::RedbStore;
 use crate::config::Config;
 use crate::dek_provider::DekProvider;
 use crate::error::BluError;
-use crate::serve::redb_store::RedbStore;
 use crate::storage::BackendKind;
 
 /// Synchronize the local redb store with the backend.

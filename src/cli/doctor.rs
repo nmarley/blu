@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use crate::agent::AgentClient;
-use crate::blob::{BlobIndex, BLOB_INDEX_FILENAME};
 use crate::block::{PlainIndex, CURRENT_INDEX_VERSION, INDEX_FILENAME};
+use crate::catalog::{BlobIndex, BLOB_INDEX_FILENAME};
 use crate::cli::clapargs::DoctorArgs;
 use crate::cli::helpers::{self, load_config_and_keys, LoadOptions};
 use crate::config::Config;
@@ -922,7 +922,7 @@ fn catalog_object_paths(cfg: &Config) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob::BlobBlockLocation;
+    use crate::catalog::BlobBlockLocation;
     use crate::cli::{init_vault, InitVaultParams};
     use crate::hash::Hash;
     use crate::io::Position;

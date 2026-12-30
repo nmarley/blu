@@ -18,8 +18,8 @@ use chrono::NaiveDateTime;
 #[cfg(test)]
 use chrono::{TimeZone, Utc};
 
+use crate::catalog::store::RedbStore;
 use crate::hash::Hash;
-use crate::serve::redb_store::RedbStore;
 
 /// S3 XML namespace used in all responses.
 const S3_NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
@@ -432,8 +432,7 @@ mod test {
     #[test]
     fn list_bucket_result_empty() {
         let tmp = tempfile::tempdir().unwrap();
-        let store =
-            crate::serve::redb_store::RedbStore::open(&tmp.path().join("test.redb")).unwrap();
+        let store = crate::catalog::store::RedbStore::open(&tmp.path().join("test.redb")).unwrap();
         let dt = from_epoch(1718774400);
 
         let xml = list_bucket_result(
@@ -466,12 +465,11 @@ mod test {
     #[test]
     fn list_bucket_result_with_contents() {
         let tmp = tempfile::tempdir().unwrap();
-        let store =
-            crate::serve::redb_store::RedbStore::open(&tmp.path().join("test.redb")).unwrap();
+        let store = crate::catalog::store::RedbStore::open(&tmp.path().join("test.redb")).unwrap();
 
         // Populate with a file so get_fileref returns a size.
-        use crate::blob::BlobIndex;
         use crate::block::{ChunkMeta, FileRef, PlainIndex};
+        use crate::catalog::BlobIndex;
         use crate::tag::TagIndex;
         use std::collections::HashSet;
         use std::path::PathBuf;
@@ -522,8 +520,7 @@ mod test {
     #[test]
     fn list_bucket_result_truncated() {
         let tmp = tempfile::tempdir().unwrap();
-        let store =
-            crate::serve::redb_store::RedbStore::open(&tmp.path().join("test.redb")).unwrap();
+        let store = crate::catalog::store::RedbStore::open(&tmp.path().join("test.redb")).unwrap();
         let dt = from_epoch(1718774400);
 
         let xml = list_bucket_result(
@@ -549,8 +546,7 @@ mod test {
     #[test]
     fn list_bucket_result_with_delimiter() {
         let tmp = tempfile::tempdir().unwrap();
-        let store =
-            crate::serve::redb_store::RedbStore::open(&tmp.path().join("test.redb")).unwrap();
+        let store = crate::catalog::store::RedbStore::open(&tmp.path().join("test.redb")).unwrap();
         let dt = from_epoch(1718774400);
 
         let mut prefixes = BTreeSet::new();

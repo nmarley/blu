@@ -183,7 +183,7 @@ fn load_keys_via_agent(cfg: &Config, passphrase: &str) -> Result<DekProvider> {
 /// state on a shared backend.
 pub fn ensure_encryption_coverage(
     plain: &crate::block::PlainIndex,
-    blob: &crate::blob::BlobIndex,
+    blob: &crate::catalog::BlobIndex,
 ) -> Result<()> {
     let missing = plain
         .blocks_map_ref()
@@ -313,8 +313,9 @@ pub fn load_config() -> Result<Config> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::blob::{BlobBuffer, BlobIndex};
+    use crate::blob::BlobBuffer;
     use crate::block::PlainIndex;
+    use crate::catalog::BlobIndex;
     use crate::storage::BackendKind;
 
     /// Build a `Config` with a single local backend named `local`

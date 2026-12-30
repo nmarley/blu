@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use glob::Pattern;
 use tokio::task::JoinSet;
 
-use crate::blob::BlobIndex;
 use crate::block::PlainIndex;
+use crate::catalog::BlobIndex;
 use crate::error::BluError;
 use crate::hash::Hash;
 use crate::storage::{self, BackendKind, ObjectAvailability, ObjectStat, RestoreOptions};
@@ -649,8 +649,8 @@ pub fn blocked_restore_error(plan: &ColdPlan) -> BluError {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::blob::BlobBlockLocation;
     use crate::block::{ChunkMeta, FileRef, PlainIndex};
+    use crate::catalog::BlobBlockLocation;
     use crate::hash::multihash;
     use crate::io::Position;
     use crate::storage::Local;

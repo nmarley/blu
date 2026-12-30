@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use age::Identity;
 use tempfile::tempdir;
 
-use crate::blob::{BlobBuffer, BlobIndex, EncBlobReader};
+use crate::blob::{BlobBuffer, EncBlobReader};
 use crate::block::PlainIndex;
+use crate::catalog::BlobIndex;
 use crate::cli::doctor::{diagnose, CheckStatus};
 use crate::cli::{init_vault, open_vault, InitVaultParams, OpenVaultParams};
 use crate::config::{self, backend::BackendConfig, Config};

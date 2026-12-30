@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use lru::LruCache;
 
 use crate::block::FileRef;
+use crate::catalog::store::RedbStore;
 use crate::error::BluError;
-use crate::serve::redb_store::RedbStore;
 use crate::storage::BackendKind;
 use crate::thaw::{self, ColdPlan};
 
@@ -269,11 +269,11 @@ pub fn unique_blob_paths_for_range(
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::blob::{BlobBlockLocation, BlobIndex};
     use crate::block::{ChunkMeta, PlainIndex};
+    use crate::catalog::store::RedbStore;
+    use crate::catalog::{BlobBlockLocation, BlobIndex};
     use crate::hash::{self, Hash};
     use crate::io::Position;
-    use crate::serve::redb_store::RedbStore;
     use crate::storage::{Local, ObjectAvailability, ObjectStat};
     use crate::tag::TagIndex;
     use tempfile::tempdir;

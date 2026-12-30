@@ -4,9 +4,7 @@
 //!
 //! See `docs/design/BLU_SERVE_DESIGN.md` for the canonical design.
 
-pub mod index_sync;
 pub mod preflight;
-pub mod redb_store;
 pub mod s3xml;
 pub mod server;
 

@@ -12,8 +12,9 @@ use tempfile::{tempdir, TempDir};
 use super::fetch::decrypt_blob_to_plaintext;
 use super::writer::verify_chunk_bytes;
 use super::{execute_restore, part_path_for, plan_restore, RestoreConfig, RestoreEvent};
-use crate::blob::{BlobBlockLocation, BlobIndex};
+use crate::blob::format;
 use crate::block::{ChunkMeta, FileRef, PlainIndex};
+use crate::catalog::{BlobBlockLocation, BlobIndex};
 use crate::compression::{compress, compress_with_progress};
 use crate::dek_provider::{encrypt_envelope, encrypt_envelope_segmented, DekProvider};
 use crate::error::BluError;
@@ -22,7 +23,6 @@ use crate::io::Position;
 use crate::keys::kek::Kek;
 use crate::storage;
 use crate::v2format::FileType;
-use crate::v3format;
 
 fn local_keys() -> DekProvider {
     DekProvider::Local {
@@ -220,7 +220,7 @@ fn decrypt_blob_to_plaintext_v2() {
     let plain = b"hello v2 restore path";
     let compressed = compress(plain).unwrap();
     let raw = encrypt_envelope(&compressed, FileType::Blob, &keys).unwrap();
-    assert_eq!(v3format::peek_version(&raw), Some(2));
+    assert_eq!(format::peek_version(&raw), Some(2));
 
     let out = decrypt_blob_to_plaintext(&raw, &keys).unwrap();
     assert_eq!(out, plain);
@@ -232,10 +232,7 @@ fn decrypt_blob_to_plaintext_v3() {
     let plain = b"hello v3 restore path that is a bit longer for segments";
     let compressed = compress(plain).unwrap();
     let raw = encrypt_envelope_segmented(&compressed, 64, &keys).unwrap();
-    assert_eq!(
-        v3format::peek_version(&raw),
-        Some(v3format::FORMAT_VERSION_V3)
-    );
+    assert_eq!(format::peek_version(&raw), Some(format::FORMAT_VERSION_V3));
 
     let out = decrypt_blob_to_plaintext(&raw, &keys).unwrap();
     assert_eq!(out, plain);
