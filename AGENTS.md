@@ -2,138 +2,23 @@
 
 Encrypted, deduplicated file archival CLI written in Rust (single crate, not a workspace).
 
-## Roles and Delegation
+## Roles, Delegation, and Council
 
-This policy governs who may do hands-on work. It controls over conflicting
-implementation, staging or commit language in any plan, including
-`docs/plans/PLAN-*.md`. Plan activation order and gates stay with the active
-plan and design contracts in `docs/design/*.md`, and the existing commit
-hygiene and approval rules still apply.
+The global `AGENTS.md` on `devbox` governs roles, read-only coordination,
+model assignments, independent review, and the Architectural Review Council
+protocol. It controls over conflicting implementation, staging, or commit
+language in any plan (`docs/plans/PLAN-*.md`).
 
-Every coordinator, including any parent session running as coordinator and
-every coordinator gear, is a manager only and read-only. It directs and
-assigns work, tracks scope, resolves decisions, routes review and requests
-verification. It makes no hands-on change through a tool, shell, generated
-output or edit, and it never stages, commits or bypasses this policy. There
-are no exceptions for a tiny fix, an example, documentation, this file,
-formatting, integration, tests, a shared file or type, or a touch-up after
-review. It delegates the work and the checks.
+Plan activation order and gates stay with the active plan
+(`docs/plans/PLAN-*.md`) and design contracts (`docs/design/*.md`).
 
-Coordination runs in two gears.
+Mandatory Architectural Review Council gates run before irreversible
+architecture locks designated in active plans or design contracts, using the
+Seat 3 `#xhigh` escalation defined in global `AGENTS.md` for irreversible
+locks such as locking a vault, blob, or index format.
 
-- Planning, architectural design, and council chairing: Gemini 4 Neon
-  (`venice/gemini-4-neon#high`) is the primary coordinator. It owns
-  planning, upfront architectural boundaries such as module seams, trait
-  boundaries and lock ordering, dispute adjudication, and chairing the
-  Architectural Review Council. Delegated workers build inside those seams
-  instead of accumulating a monolith.
-- Pre-specced build loops: Gemini Helium (`venice/gemini-helium#medium`) may
-  run as the read-only coordinator for routine, pre-specced
-  build-review-commit execution loops and scoped bug fixes once boundaries are
-  locked. It does not invent architectural boundaries or amend design
-  contracts.
-
-Technical disputes stay inside the agent workflow. When
-`venice/gemini-helium#medium` coordinates a build session, it must spawn a
-fresh read-only `venice/gemini-4-neon#high` subagent for a binding technical
-ruling, rather than punting the decision to the operator, whenever any of
-these occurs:
-
-1. The implementer and reviewer are deadlocked after one fix round.
-2. The work hits an unspecified module seam, trait boundary, lock-order
-   question, or schema or contract conflict.
-3. A unit fails independent review twice, or attempts to spill outside its
-   permitted files or scope.
-
-If a `venice/gemini-helium#medium` build session triggers an automatic
-mid-stage Architectural Review Council circuit breaker, it pauses and hands
-off to a `venice/gemini-4-neon#high` session to chair the council.
-
-Every assignment names an explicit model. Use
-`venice/deepseek-v4-1-flash-1017-ultrafast` for investigation and
-implementation, with investigation read-only, and
-`venice/deepseek-v4-1-flash-1214` for a fresh independent read-only unit
-reviewer. `venice/gemini-helium` never serves as both coordinator and unit
-reviewer on the same unit. Never inherit a model or fall back to one silently.
-
-One named implementer owns each atomic diff: every edit, fix and check, and its
-eventual staging and commit. A reviewer with no part in the work judges the
-complete change, including new paths, against the original acceptance criteria.
-It never writes or approves work it took part in. Approval covers the exact
-final content, so any later change voids it and returns the diff to independent
-review.
-
-After an explicit reviewer pass and the coordinator's release, the same
-implementer rechecks the approved diff and live Git state, then commits through
-the prescribed commit-tool and the commit workflow with the validated message
-unchanged. It returns the verified commit hash, evidence and remaining risks. If
-a role or required tool cannot do its part, stop and report to the operator; the
-coordinator does not take over.
-
-## Architectural Review Council
-
-Unit review checks whether an atomic diff satisfies its local spec. The
-Architectural Review Council audits high-level direction, sequencing, scope,
-boundaries, monolith or churn drift, and architectural invariants across
-distinct model families, so no single model drives off the rails.
-
-The council has three seats, one per frontier family, all strictly read-only:
-
-- Seat 1, Google: `venice/gemini-4-neon`. Scope discipline, sequencing
-  leverage, and anti-overengineering.
-- Seat 2, OpenAI: `venice/openai-gpt-63-astra`. Invariants, crash and recovery
-  rigor, and adversarial edge-case scrutiny. It stays separated from day-to-day
-  management to eliminate self-grading.
-- Seat 3, Anthropic: `venice/claude-opus-5-6` for standard gates. Rust systems
-  ergonomics, module boundaries, concurrency and abstraction taste. Escalate
-  this seat to `venice/claude-opus-5-6#xhigh` for major irreversible
-  architecture locks, such as locking a vault, blob, or index format.
-
-The council stays capped at three seats, one per frontier family. Update model
-IDs as frontier releases move rather than adding seats. Every seat assignment
-names its exact model ID explicitly and never inherits or falls back silently.
-If a required seat model is unavailable, stop and report to the operator.
-
-The protocol is blind parallel critique, then synthesis.
-
-- Briefing packet: the coordinator prepares pointers to the branch range since
-  the last council, `git log --stat`, changed design contracts and active
-  plans, and CI or test outcomes. Seats stay strictly read-only and high-level.
-  They do no line-by-line code nitpicking and inspect source structure only
-  when a structural signal such as file bloat requires checking module layout.
-- Blind parallel execution: launch all three seats simultaneously as fresh,
-  independent read-only subagents with identical briefing packets and zero
-  visibility into each other's output. No seat anchors another, and Seat 1 is
-  not anchored by the ongoing coordinator conversation.
-- Critique format: each seat returns roughly one page covering top strengths to
-  keep, the top three to five architectural, scope, or sequencing risks with an
-  explicit `Recommend: Change X because Y`, and any monolith, coupling, or
-  verification-drift signals visible in `git log --stat`.
-- Synthesis and decision: the council chair sorts the three blind critiques
-  into three buckets for the operator. The chair is always
-  `venice/gemini-4-neon#high`, never a lower-tier build-loop coordinator such
-  as `venice/gemini-helium`. Unanimous or 2-of-3 high-signal calls default to
-  adoption upon operator confirmation. Genuine architectural splits get one
-  `(Recommended)` choice from the chair with the tradeoff stated, and the
-  operator decides. Dropped low-level or speculative nitpicks are named as
-  dropped. The council is advisory, not a voting parliament, and never
-  compromises by blending incompatible designs.
-- Record and execution: a dated brief in
-  `docs/reviews/YYYY-MM-DD-council.md` is recorded only when a council
-  materially changes direction, and the coordinator never writes it directly.
-  Routine stay-the-course reviews remain in the conversation. The dated brief
-  and any operator-approved contract or plan edit then run through the normal
-  single-implementer, independent-reviewer, and commit workflow.
-
-Cadence is gate-driven plus circuit breakers, never on a timer.
-
-- Mandatory gate reviews run before irreversible architecture locks designated
-  in active plans (`docs/plans/PLAN-*.md`) or design contracts
-  (`docs/design/*.md`).
-- Automatic mid-stage circuit breakers run mid-stage whenever a single stage
-  exceeds roughly 10 commits or 5,000 net changed lines, a single source file
-  grows by more than 1,000 lines in one stage, or a stage needs to amend a
-  normative design contract mid-flight.
+Blu requires a frontier host (`devbox`) for program execution and council
+gates. Reading, documentation, and small fixes may happen on either host.
 
 ## Commands
 
