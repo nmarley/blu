@@ -72,13 +72,24 @@ during merge (`src/index_merge.rs`), and upload whole on every push.
 ### Relationship to existing branches and plans
 
 - `docs/design/RESTORE_MEMORY_BRIEF.md` is superseded by Stage 2.
-- `docs/plans/active/PLAN-archival-hardening.md` and
-  `docs/plans/active/PLAN-backup-ux-cleanup.md` are deferred and re-scoped
-  until Stages 1 through 4 settle the format and catalog boundaries. The
-  `-vv` AWS key-ID log leak is pulled forward into Stage 3.
-- `origin/incremental-index-skip` (`af52212`) stays an operator-managed
-  branch decision: it may land standalone or be bundled with the Stage 4
-  catalog lock.
+- `docs/reviews/2026-12-29-council.md` holds the Stage 4a gate and the
+  Council-locked Stage 5 re-sequencing. Stages 5a through 5d below follow
+  that record.
+- `docs/plans/active/PLAN-archival-hardening.md` loses five of its six
+  workstreams to Stage 4 and to Stage 5. The 64 MiB blob capacity pin, the
+  4 MiB FastCDC maximum chunk size, the `.blu/serve.dirty` sidecar WAL, and
+  the standalone `docs/design/MULTI_DEVICE_GC_DESIGN.md` are retired in
+  favor of the locked v4 contracts. FastCDC is sequenced into Stage 5a,
+  while S3 Cargo feature gating and the `serve/server.rs` split are
+  sequenced into Stage 5d. Only its docs refresh and CI drift guard
+  workstream stays independent.
+- `docs/plans/active/PLAN-backup-ux-cleanup.md` UX items sequence into
+  Stage 5d, on the new seams. The `-vv` AWS key-ID log leak is pulled
+  forward into Stage 3.
+- `origin/incremental-index-skip` (`af52212`) must not merge standalone.
+  Its local mtime/size stat-skip is ported onto `CatalogStore`'s
+  `local_stat_cache` table as specified in
+  `docs/design/CATALOG_PACKS_DESIGN.md`.
 
 ## Goals
 
@@ -99,8 +110,12 @@ during merge (`src/index_merge.rs`), and upload whole on every push.
   least 128 KiB and eligible, and stay separate from hot catalog and keys.
 - Adding a server-side coordination database or breaking mnemonic-only
   recovery from dumb object storage.
-- Implementing FastCDC, S3 Cargo feature gating, or a `serve/server.rs`
-  module split ahead of the core memory, transport, and catalog fixes.
+- Landing FastCDC, S3 Cargo feature gating, or the `serve/server.rs` module
+  split ahead of the format and catalog locks. FastCDC ships with `BLUB` v4
+  in Stage 5a; S3 gating and the `serve/server.rs` split ship in Stage 5d.
+- Preserving v2/v3 blob read support, monolithic `BLUI` v2 index support,
+  or `--upgrade-format` migrators. Pre-v4 vaults restore through a legacy
+  binary per `docs/design/LEGACY_V2_V3_RESTORE.md`.
 
 ## Design notes
 
@@ -129,19 +144,35 @@ and a targeted, cached serve preflight. Per-blob sealing stops copying the
 plaintext twice, and `-vv` no longer enables AWS SDK debug output that
 logs access key IDs.
 
-Stage 4 is a council-gated greenfield lock over two coupled proposals.
-First, independently compressed segments or chunks per blob with an
-incompressible-media skip and a smaller default blob target of about
-16 MiB. Second, immutable delta or pack encrypted index files with one
-unified local `redb` working store shared by the CLI and `serve`. The
-second proposal solves resumable backup checkpoints, O(delta) slow-link
-pushes, a low-RAM CLI, conflict-free multi-device sync, and `serve` flush
-safety as one design instead of four. Both are irreversible format locks,
+Stage 4 is a council-gated greenfield lock, recorded in
+`docs/reviews/2026-12-29-council.md`, over two coupled contracts.
+`docs/design/BLOB_V4_FORMAT.md` locks `BLUB` v4: a 16 MiB stored payload
+target with a 1/2/4/8/16 MiB tail ladder, 64 KiB AEAD segments with 512 KiB
+aligned `serve` read windows, a per-chunk `raw`/`zstd` codec tag that leaves
+the zstd level and the incompressible-skip threshold as writer policy, no
+plaintext `plaintext_len` in the header, an encrypted payload-tail `BlobToc`,
+a catalog-mirrored wrapped DEK, FastCDC at 128 KiB / 512 KiB / 2 MiB, a
+raised `thaw --status` bare cap of 20,000, and a greenfield drop of v2/v3
+reads and `--upgrade-format`.
+`docs/design/CATALOG_PACKS_DESIGN.md` locks the catalog: immutable
+primary-facts `BLUI` v4 delta packs under `indexes/` with LIST discovery, a
+power-of-2 padding ladder, size-tiered compaction via `covered_ids`,
+path-keyed HLC ops that decouple `FileManifest` from `content_hash`, 2-phase
+14-day grace-period GC (`RetireBlob` and `PurgeBlob`, with `--immediate` as
+a solo override), separate local `redb` files (`.blu/catalog.redb` and
+`.blu/serve.redb`, mode `0600`, 64 MiB capped cache, plaintext local paths
+relying on OS full-disk encryption) sharing one `CatalogStore`, and a durable
+local encrypted `.blu/outbox/` for `blu serve`. Both are irreversible locks,
 so nothing is implemented before the gate.
 
-Stage 5 lands resumable writes, the delta catalog, and streaming
-maintenance on the locked contracts, then re-examines the deferred items
-against the new seams.
+Stage 5 lands the locked contracts in four substages. `5a` is the pure module
+move plus `BLUB` v4 and FastCDC, so the format lands before any v4 vault
+exists. `5b` is the immutable catalog packs, the shared `CatalogStore`, the
+`serve` outbox, and the crash, concurrency, and mnemonic-recovery evidence,
+and it ends at a mandatory mid-stage Council checkpoint. `5c` is the
+resumable writer and streaming maintenance surface, built only on a proven
+catalog. `5d` is the deferred structural work: the `serve/server.rs` split,
+S3 Cargo feature gating, and the remaining UX items on the new seams.
 
 ## Stages
 
@@ -177,18 +208,31 @@ Stage 4: Council gate on greenfield format and catalog lock
   4a: Convene the 3-seat read-only Council (`gemini-4-neon`,
       `openai-gpt-63-astra`, `claude-opus-5-6#xhigh`) on blob size and
       per-segment compression framing, and on immutable delta indexes plus
-      a unified local `redb`
-  4b: Lock the resulting design contracts in `docs/design/` and retire or
-      re-scope superseded plans
+      a shared local `redb` working store
+  4b: Lock `docs/design/BLOB_V4_FORMAT.md` and
+      `docs/design/CATALOG_PACKS_DESIGN.md`, document the pre-v4 recovery
+      path in `docs/design/LEGACY_V2_V3_RESTORE.md`, update this plan, and
+      retire or re-scope the superseded `PLAN-archival-hardening` items
 
-Stage 5: Resumable writes, delta catalog, and streaming maintenance
-  5a: Implement checkpointed resumable `backup` and streaming
-      `rewrite_blobs` on the locked architecture
-  5b: Implement immutable delta index files and a unified local `redb`
-      working store across CLI and `serve`, plus multi-device-safe orphan
-      GC
-  5c: Revisit deferred items (`PLAN-backup-ux-cleanup`, FastCDC, S3
-      feature gating, `serve/server.rs` module split) on the new seams
+Stage 5: Locked v4 contracts for streaming format, catalog, and maintenance
+    Prerequisite: the delete-resurrection and deferred-reclaim hotfix, plus
+      a green headless smoke and PQ test run, land before 5a
+  5a: Pure-move the `src/blob/` and `src/catalog/` module splits first,
+      then implement `BLUB` v4 (dropping v2/v3 read support and
+      `--upgrade-format`), FastCDC at 128 KiB / 512 KiB / 2 MiB, and the
+      raised `thaw --status` bare cap of `20_000`
+  5b: Implement immutable `BLUI` v4 catalog packs, the shared
+      `CatalogStore` (`.blu/catalog.redb` and `.blu/serve.redb`, mode
+      `0600`, 64 MiB capped cache, `local_stat_cache`), the durable
+      `.blu/outbox/` for `blu serve`, and the crash, concurrency, and
+      mnemonic-recovery tests, then hold the mandatory mid-stage Architectural
+      Review Council checkpoint before Stage 5c
+  5c: Implement checkpointed resumable `backup`, streaming `rewrite_blobs`
+      and `defrag-blobs`, and explicit `blu gc` (dry-run by default, 14-day
+      grace window, `--immediate` solo override)
+  5d: Split `src/serve/server.rs`, add the optional S3 Cargo feature gate,
+      and land the remaining `PLAN-backup-ux-cleanup` UX items on the new
+      seams
 
 ## Acceptance
 
@@ -237,16 +281,50 @@ Stage 4:
 - Blob framing and catalog format contracts exist in `docs/design/`
   before any code that depends on them lands.
 
-Stage 5:
+Stage 5a:
+
+- A sealed `BLUB` v4 blob carries exactly the 16 MiB stored payload target or
+  the smallest rung of the 1/2/4/8/16 MiB tail ladder, and no other size.
+- FastCDC streaming and slice APIs emit byte-identical boundaries for
+  identical input, including 4096-byte slices, and prepending one byte to a
+  file preserves most downstream chunks.
+- A single chunk read fetches exactly the segments its `stored_len` spans, so
+  a random chunk read is O(1) in blob size rather than a prefix scan.
+- Deleting the catalog and reading a blob's header plus tail segment recovers
+  its full ToC and every chunk from a bare bucket.
+- A pre-v4 blob is refused outright, with no partial read.
+
+Stage 5b:
+
+- A catalog push over a slow link transfers O(delta) rather than the whole
+  catalog.
+- Packs ingested in any shuffled order, and with duplicates, produce
+  identical materialized state.
+- Two peers that chunk identical content differently converge with one
+  `content_hash`, two manifests, and no conflict.
+- `kill -9` immediately after a `serve` PUT returns 200 loses zero
+  acknowledged writes, and the next start drains `.blu/outbox/`.
+- Deleting `.blu/catalog.redb` and pulling rebuilds identical materialized
+  state from `indexes/`.
+- The mandatory mid-stage Council checkpoint after 5b passes before 5c
+  begins.
+
+Stage 5c:
 
 - An interrupted `backup` resumes from a checkpoint without re-uploading
   already sealed blobs.
-- A catalog push over a slow link transfers O(delta) rather than the whole
-  catalog.
-- Two devices pushing concurrently reconcile without losing either side's
-  changes.
-- `defrag-blobs` streams a large vault below the RSS bound.
-- Deferred items carry explicit decisions: adopt, defer, or drop.
+- `defrag-blobs` streams a large vault below the 512 MiB RSS bound.
+- Normal `rm`, `serve DELETE`, and `rewrite_blobs` delete zero backend blobs.
+- `blu gc` defaults to dry-run, respects the 14-day grace window, and
+  recomputes full reachability before it deletes anything.
+
+Stage 5d:
+
+- No `src/serve/*.rs` file exceeds roughly 1.5k LOC after the split.
+- `cargo build --no-default-features` succeeds without the AWS SDK, and a
+  local-only vault flow passes on that build.
+- The `PLAN-backup-ux-cleanup` acceptance checks stay green on the new
+  seams.
 
 ## References
 
@@ -263,6 +341,9 @@ Stage 5:
 - `src/serve/redb_store.rs` (`dump_to_indexes`, `populate_from_indexes`)
 - `src/index_merge.rs`
 - `docs/design/RESTORE_MEMORY_BRIEF.md` (superseded by Stage 2)
+- `docs/design/BLOB_V4_FORMAT.md`, `docs/design/CATALOG_PACKS_DESIGN.md`,
+  `docs/design/LEGACY_V2_V3_RESTORE.md`
+- `docs/reviews/2026-12-29-council.md`
 - `docs/design/BLU_SERVE_DESIGN.md`,
   `docs/design/ENVELOPE_ENCRYPTION_DESIGN.md`
 - `docs/plans/active/PLAN-restore-fetch-resilience.md`
