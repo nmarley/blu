@@ -69,6 +69,23 @@ impl Hash {
         self.0.to_vec()
     }
 
+    /// Borrows the raw multihash bytes without copying.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Whether this value is exactly one Blake3-256 multihash.
+    ///
+    /// The catalog wire format accepts only 34-byte Blake3-256
+    /// multihashes, so every decoded hash is checked with this before it
+    /// can become catalog state.
+    pub fn is_blake3_256(&self) -> bool {
+        self.0.len() == 34
+            && self.0[0] == BLAKE3_256 as u8
+            && self.0[1] == 0x20
+            && Multihash::<64>::from_bytes(&self.0).is_ok()
+    }
+
     /// Return a short version of hash in hex
     pub fn dbg_short(&self, len: usize) -> String {
         match Multihash::<64>::from_bytes(&self.0) {
@@ -126,5 +143,43 @@ impl StreamingHash {
 impl Default for StreamingHash {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn as_bytes_matches_to_bytes() {
+        let hash = Hash::from(multihash(b"catalog fact").to_bytes());
+        assert_eq!(hash.as_bytes(), hash.to_bytes().as_slice());
+        assert_eq!(hash.as_bytes().len(), 34);
+    }
+
+    #[test]
+    fn is_blake3_256_accepts_a_blake3_256_multihash() {
+        assert!(Hash::from(multihash(b"payload").to_bytes()).is_blake3_256());
+        assert!(StreamingHash::new().finalize().is_blake3_256());
+    }
+
+    #[test]
+    fn is_blake3_256_rejects_wrong_length() {
+        assert!(!Hash::from(vec![BLAKE3_256 as u8, 0x1e]).is_blake3_256());
+        assert!(!Hash::from(vec![0u8; 33]).is_blake3_256());
+        assert!(!Hash::from(vec![0u8; 35]).is_blake3_256());
+        assert!(!Hash::from(Vec::new()).is_blake3_256());
+    }
+
+    #[test]
+    fn is_blake3_256_rejects_wrong_code() {
+        let sha2_256 = Multihash::<64>::wrap(0x12, &[0xAB; 32]).unwrap();
+        assert!(!Hash::from(sha2_256.to_bytes()).is_blake3_256());
+    }
+
+    #[test]
+    fn is_blake3_256_rejects_wrong_digest_length() {
+        let short = Multihash::<64>::wrap(BLAKE3_256, &[0xCD; 31]).unwrap();
+        assert!(!Hash::from(short.to_bytes()).is_blake3_256());
     }
 }
