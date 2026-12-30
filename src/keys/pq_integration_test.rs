@@ -15,6 +15,108 @@ mod test {
     use crate::keys::pq::{self, PqIdentity, PqRecipient};
     use age::{Identity, Recipient};
 
+    /// First Go `age` release whose `age-keygen` understands `--pq`.
+    const GO_AGE_MIN_PQ_VERSION: &str = "1.3.1";
+
+    /// Returns true when `age-keygen` stderr means this Go `age` build has no
+    /// `--pq` flag, as opposed to a genuine failure.
+    fn is_unsupported_pq_flag(stderr: &str) -> bool {
+        let stderr = stderr.to_lowercase();
+        [
+            "-pq",
+            "flag provided but not defined",
+            "unknown flag",
+            "unrecognized",
+        ]
+        .iter()
+        .any(|needle| stderr.contains(needle))
+    }
+
+    /// Generates a PQ keypair with Go `age-keygen --pq`.
+    ///
+    /// Returns `None` after printing a skip notice when Go `age` is missing or
+    /// predates `--pq` support, so interop tests skip instead of failing.
+    fn generate_go_pq_keypair() -> Option<(String, String)> {
+        match std::process::Command::new("age").arg("--version").output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                eprintln!(
+                    "skipping Go age interop test (age --version failed: {})",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                return None;
+            }
+            Err(err) => {
+                eprintln!("skipping Go age interop test (age not runnable: {err})");
+                return None;
+            }
+        }
+
+        let keygen = match std::process::Command::new("age-keygen")
+            .arg("--pq")
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) => {
+                eprintln!("skipping Go age interop test (age-keygen not runnable: {err})");
+                return None;
+            }
+        };
+
+        if !keygen.status.success() {
+            let stderr = String::from_utf8_lossy(&keygen.stderr).into_owned();
+            if is_unsupported_pq_flag(&stderr) {
+                eprintln!(
+                    "skipping Go age interop test (age-keygen --pq unsupported; \
+                     Go age >= {GO_AGE_MIN_PQ_VERSION} required)"
+                );
+                return None;
+            }
+            panic!("age-keygen --pq failed with unexpected error: {stderr}");
+        }
+
+        // First line is "# created: ..."
+        // Second line is "# public key: age1pq..."
+        // Third line is "AGE-SECRET-KEY-PQ-..."
+        let keygen_output = String::from_utf8_lossy(&keygen.stdout);
+        let pubkey = keygen_output
+            .lines()
+            .find_map(|line| line.split_once("public key: "))
+            .map(|(_, key)| key.trim())
+            .expect("age-keygen --pq output is missing a public key line")
+            .to_string();
+        let secret_line = keygen_output
+            .lines()
+            .find(|line| line.starts_with("AGE-SECRET-KEY-PQ-"))
+            .expect("age-keygen --pq output is missing a secret key line")
+            .trim()
+            .to_string();
+
+        Some((pubkey, secret_line))
+    }
+
+    #[test]
+    fn is_unsupported_pq_flag_detects_older_go_age() {
+        // Exact stderr from Go age 1.1.1 `age-keygen --pq`.
+        assert!(is_unsupported_pq_flag(
+            "flag provided but not defined: -pq\n"
+        ));
+        assert!(is_unsupported_pq_flag("unknown flag: --pq"));
+        assert!(is_unsupported_pq_flag("flag: unrecognized argument"));
+        assert!(is_unsupported_pq_flag(
+            "age-keygen: -pq is not a valid option"
+        ));
+
+        // Real failures must not be read as "this build lacks --pq".
+        assert!(!is_unsupported_pq_flag(""));
+        assert!(!is_unsupported_pq_flag(
+            "age-keygen: error: failed to write output file: permission denied\n"
+        ));
+        assert!(!is_unsupported_pq_flag(
+            "age-keygen: error: could not gather randomness\n"
+        ));
+    }
+
     #[test]
     fn full_pipeline_mnemonic_to_data() {
         // Step 1: BIP39 mnemonic -> seed
@@ -145,33 +247,10 @@ mod test {
         // Go age v1.3.1. This tests interoperability.
         //
         // If Go age is not available, skip this test.
-        let age_bin = std::process::Command::new("age").arg("--version").output();
-        if age_bin.is_err() {
-            eprintln!("skipping Go age interop test (age not found)");
+        let Some((pubkey, secret_line)) = generate_go_pq_keypair() else {
             return;
-        }
-
-        // Generate a Go-compatible PQ keypair
-        let keygen = std::process::Command::new("age-keygen")
-            .arg("--pq")
-            .output()
-            .unwrap();
-        assert!(keygen.status.success(), "age-keygen --pq failed");
-
-        let keygen_output = String::from_utf8(keygen.stdout).unwrap();
-        // First line is "# created: ..."
-        // Second line is "# public key: age1pq..."
-        // Third line is "AGE-SECRET-KEY-PQ-..."
-        let pubkey_line = keygen_output
-            .lines()
-            .find(|l| l.contains("public key:"))
-            .unwrap();
-        let pubkey = pubkey_line.split(": ").nth(1).unwrap().trim();
-        let secret_line = keygen_output
-            .lines()
-            .find(|l| l.starts_with("AGE-SECRET-KEY-PQ-"))
-            .unwrap()
-            .trim();
+        };
+        let pubkey = pubkey.as_str();
 
         // Parse the Go-generated public key with our code
         let recipient = pq::parse_pq_recipient(pubkey).unwrap();
@@ -190,7 +269,7 @@ mod test {
         let enc_path = tmp.path().join("encrypted.age");
         let key_path = tmp.path().join("key.txt");
         std::fs::write(&enc_path, &encrypted).unwrap();
-        std::fs::write(&key_path, secret_line).unwrap();
+        std::fs::write(&key_path, &secret_line).unwrap();
 
         // Decrypt with Go age
         let decrypt = std::process::Command::new("age")
@@ -212,30 +291,10 @@ mod test {
     fn our_code_decrypts_go_age_pq_output() {
         // Encrypt data with Go age v1.3.1 PQ, then decrypt with our
         // PQ implementation. This tests the reverse direction.
-        let age_bin = std::process::Command::new("age").arg("--version").output();
-        if age_bin.is_err() {
-            eprintln!("skipping Go age interop test (age not found)");
+        let Some((pubkey, secret_line)) = generate_go_pq_keypair() else {
             return;
-        }
-
-        // Generate a PQ keypair with Go age
-        let keygen = std::process::Command::new("age-keygen")
-            .arg("--pq")
-            .output()
-            .unwrap();
-        assert!(keygen.status.success());
-
-        let keygen_output = String::from_utf8(keygen.stdout).unwrap();
-        let pubkey_line = keygen_output
-            .lines()
-            .find(|l| l.contains("public key:"))
-            .unwrap();
-        let pubkey = pubkey_line.split(": ").nth(1).unwrap().trim();
-        let secret_line = keygen_output
-            .lines()
-            .find(|l| l.starts_with("AGE-SECRET-KEY-PQ-"))
-            .unwrap()
-            .trim();
+        };
+        let pubkey = pubkey.as_str();
 
         // Write plaintext to a temp file, encrypt with Go age
         let tmp = tempfile::tempdir().unwrap();
@@ -258,7 +317,7 @@ mod test {
 
         // Read the encrypted data and decrypt with our code
         let encrypted = std::fs::read(&enc_path).unwrap();
-        let identity = pq::parse_pq_identity(secret_line).unwrap();
+        let identity = pq::parse_pq_identity(&secret_line).unwrap();
 
         let decryptor = age::Decryptor::new(&encrypted[..]).unwrap();
         let mut reader = decryptor
