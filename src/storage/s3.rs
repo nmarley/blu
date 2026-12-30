@@ -270,6 +270,20 @@ impl AmazonS3 {
             .await
     }
 
+    /// Delete the object at `path` when it is present.
+    ///
+    /// S3 `DeleteObject` is already idempotent for a missing key, so this
+    /// delegates to [`AmazonS3::delete`] and only absorbs an error that
+    /// still reports not-found. A crash-resumed compaction can therefore
+    /// rerun its deletes without special-casing absence.
+    pub async fn delete_if_exists(&self, path: &Path) -> Result<(), BluError> {
+        match self.delete(path).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.is_not_found() => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Write data to a known path in the backend (not hash-derived).
     ///
     /// Catalog paths (`indexes/`, `keys/`) are put as `STANDARD` with
@@ -319,6 +333,24 @@ impl AmazonS3 {
     /// token captured per attempt, so a failure on page 47 retries page
     /// 47 instead of restarting the listing.
     pub async fn list_blob_paths(&self) -> Result<Vec<PathBuf>, BluError> {
+        self.list_prefix(super::BLOB_PREFIX).await
+    }
+
+    /// List relative paths of objects under `<prefix>/` in the bucket.
+    ///
+    /// A single `LIST indexes/` is how pack discovery finds every catalog
+    /// pack, so the prefix scoping is what keeps a pull from walking the
+    /// blob shards. Keys come back without the configured vault prefix and
+    /// keep the `<prefix>/` component, matching local relative paths, and
+    /// are sorted ascending. A prefix with no objects yields an empty
+    /// vector. The prefix is trimmed of leading and trailing `/`; an empty
+    /// prefix or one containing `..` is rejected.
+    ///
+    /// Pages are retried independently, with the continuation token
+    /// captured per attempt, so a transient failure retries the current
+    /// page rather than restarting the whole listing.
+    pub async fn list_prefix(&self, prefix: &str) -> Result<Vec<PathBuf>, BluError> {
+        let clean_prefix = super::clean_list_prefix(prefix)?;
         let mut out = Vec::new();
         let vault_prefix = {
             let p = self.prefix.to_string_lossy();
@@ -330,7 +362,7 @@ impl AmazonS3 {
                 format!("{}/", p)
             }
         };
-        let list_prefix = format!("{}{}/", vault_prefix, super::BLOB_PREFIX);
+        let list_prefix = format!("{}{}/", vault_prefix, clean_prefix);
 
         let mut continuation: Option<String> = None;
         loop {
@@ -641,6 +673,10 @@ impl AmazonS3 {
         let archive_status = resp.archive_status().map(|s| s.as_str().to_string());
         let restore_header = resp.restore().map(|s| s.to_string());
         let content_length = resp.content_length().map(|n| n as u64);
+        let last_modified_ms = resp
+            .last_modified()
+            .and_then(|dt| dt.to_millis().ok())
+            .and_then(|ms| u64::try_from(ms).ok());
 
         let availability = classify_availability(
             storage_class.as_deref(),
@@ -655,6 +691,7 @@ impl AmazonS3 {
             availability,
             restore_header,
             content_length,
+            last_modified_ms,
         })
     }
 }

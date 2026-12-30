@@ -28,6 +28,13 @@ pub use transport::{
 /// so bucket filters and listing can scope to this prefix alone.
 pub const BLOB_PREFIX: &str = "blobs";
 
+/// Top-level backend directory holding immutable catalog packs.
+///
+/// Packs are the whole catalog: `open`, `pull`, and `doctor` discover them
+/// with a single listing of this prefix, never by walking [`BLOB_PREFIX`].
+/// Key material stays in its own sibling directory.
+pub const INDEX_PREFIX: &str = "indexes";
+
 /// Object tag key for blu role classification on S3 puts.
 pub const TAG_ROLE_KEY: &str = "blu-role";
 /// Tag value for content-addressed blob objects (Intelligent-Tiering candidates).
@@ -99,6 +106,12 @@ pub struct ObjectStat {
     pub restore_header: Option<String>,
     /// Object size in bytes when known.
     pub content_length: Option<u64>,
+    /// Object last-modified time in epoch milliseconds when known.
+    ///
+    /// Local backends report filesystem mtime; S3 reports the
+    /// `Last-Modified` header. Garbage collection uses this as the start of
+    /// the grace clock for backend orphans that carry no catalog fact.
+    pub last_modified_ms: Option<u64>,
 }
 
 /// Summary of a bucket's Intelligent-Tiering configurations.
@@ -272,9 +285,59 @@ impl BackendKind {
     /// output. Collects the full set into memory; large backends may
     /// be slow.
     pub async fn list_blob_paths(&self) -> Result<Vec<PathBuf>, BluError> {
+        self.list_prefix(BLOB_PREFIX).await
+    }
+
+    /// List relative paths of backend objects under `<prefix>/`.
+    ///
+    /// Returned paths keep the `<prefix>/` component and are sorted
+    /// ascending, so tier-prefixed catalog packs come back in tier order
+    /// from a single call. A prefix with no objects, or one that does not
+    /// exist at all, yields an empty vector rather than an error. Collects
+    /// the full set into memory; large backends may be slow.
+    ///
+    /// An empty prefix or one containing a `..` component is rejected,
+    /// so a listing can never escape the backend's top level.
+    pub async fn list_prefix(&self, prefix: &str) -> Result<Vec<PathBuf>, BluError> {
         match self {
-            Self::Local(b) => b.list_blob_paths().await,
-            Self::AmazonS3(b) => b.list_blob_paths().await,
+            Self::Local(b) => b.list_prefix(prefix).await,
+            Self::AmazonS3(b) => b.list_prefix(prefix).await,
+        }
+    }
+
+    /// Delete the object at `path` when it is present.
+    ///
+    /// A missing object is success, which is what makes crash-resumed
+    /// catalog compaction and garbage collection safe to rerun.
+    pub async fn delete_if_exists(&self, path: &Path) -> Result<(), BluError> {
+        match self {
+            Self::Local(b) => b.delete_if_exists(path).await,
+            Self::AmazonS3(b) => b.delete_if_exists(path).await,
+        }
+    }
+
+    /// Verify that the backend object at `path` is exactly `expected_len`
+    /// bytes.
+    ///
+    /// Probes metadata instead of fetching the body, so verification never
+    /// counts as object access. A missing object propagates
+    /// [`BluError::StorageFileNotFound`] (and transport failures propagate
+    /// unchanged); an object that exists with a different size, or whose
+    /// backend reports no size, returns [`BluError::StorageError`].
+    pub async fn verify_object_size(&self, path: &Path, expected_len: u64) -> Result<(), BluError> {
+        let stat = self.stat_object(path).await?;
+        match stat.content_length {
+            Some(actual) if actual == expected_len => Ok(()),
+            Some(actual) => Err(BluError::StorageError(format!(
+                "size verification failed for {}: expected {} bytes, backend reports {}",
+                path.display(),
+                expected_len,
+                actual
+            ))),
+            None => Err(BluError::StorageError(format!(
+                "size verification failed for {}: backend reported no content length",
+                path.display()
+            ))),
         }
     }
 
@@ -334,6 +397,30 @@ pub fn is_blob_path(path: &Path) -> bool {
 /// [`BLOB_PREFIX`].
 pub fn is_non_blob_prefix(path: &Path) -> bool {
     !is_blob_path(path)
+}
+
+/// Normalize a backend list prefix and reject unsafe shapes.
+///
+/// Leading and trailing `/` are trimmed so callers may pass `indexes`,
+/// `indexes/`, or `/indexes/`. The result must be a relative path built
+/// only from normal components: an empty prefix, a `.` component, or a
+/// `..` component is rejected, so a listing can never escape the
+/// backend's top level.
+pub(crate) fn clean_list_prefix(prefix: &str) -> Result<String, BluError> {
+    let trimmed = prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err(BluError::StorageError(
+            "list prefix must name a directory, got an empty prefix".into(),
+        ));
+    }
+    for component in Path::new(trimmed).components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err(BluError::StorageError(format!(
+                "list prefix must be a relative path of normal components: {prefix:?}"
+            )));
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Get a path for the encrypted data.

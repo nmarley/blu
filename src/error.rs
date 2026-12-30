@@ -191,6 +191,23 @@ pub enum BluError {
 /// Convenient type alias for Results using BluError.
 pub type Result<T> = std::result::Result<T, BluError>;
 
+impl BluError {
+    /// True when this error means a backend object simply is not there.
+    ///
+    /// A missing object surfaces either as an explicit
+    /// [`BluError::StorageFileNotFound`] or, from a raw filesystem call, as
+    /// an [`BluError::Io`] carrying [`std::io::ErrorKind::NotFound`].
+    /// Tolerant callers, such as idempotent deletes and crash-resumed
+    /// sweeps, check this instead of matching both shapes.
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            Self::StorageFileNotFound { .. } => true,
+            Self::Io(err) => err.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
+        }
+    }
+}
+
 fn format_archived_detail(storage_class: Option<&str>, access_tier: Option<&str>) -> String {
     match (storage_class, access_tier) {
         (Some(sc), Some(tier)) => format!(" (class={sc}, tier={tier})"),
@@ -318,5 +335,31 @@ mod test {
             err.to_string(),
             "object archived (restore required): d/dd4/blob (class=INTELLIGENT_TIERING, tier=DEEP_ARCHIVE_ACCESS)"
         );
+    }
+
+    #[test]
+    fn is_not_found_accepts_missing_objects() {
+        let missing = BluError::StorageFileNotFound {
+            path: PathBuf::from("indexes/t000-abc.pack"),
+        };
+        assert!(missing.is_not_found());
+
+        let io_missing = BluError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no such file",
+        ));
+        assert!(io_missing.is_not_found());
+    }
+
+    #[test]
+    fn is_not_found_rejects_everything_else() {
+        let denied = BluError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert!(!denied.is_not_found());
+
+        assert!(!BluError::NotARepository.is_not_found());
+        assert!(!BluError::StorageError("size mismatch".into()).is_not_found());
     }
 }

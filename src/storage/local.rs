@@ -58,17 +58,18 @@ impl Local {
         &self.transport
     }
 
-    /// Total bytes returned by `read_data` and `read_range` on this
-    /// backend (and its clones) since creation. Used to measure the v3
-    /// prefix-fetch win against a v2 whole-blob read.
+    /// Total bytes returned by `read_data`, `read_range`, and
+    /// `read_from_path` on this backend (and its clones) since creation.
+    /// Used to measure the v3 prefix-fetch win against a v2 whole-blob
+    /// read.
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read.load(Ordering::Relaxed)
     }
 
-    /// Number of `read_data` / `read_range` calls served on this backend
-    /// (and its clones) since creation. Paired with [`Local::bytes_read`],
-    /// this pins both the request count and the exact byte range of a read
-    /// path under test.
+    /// Number of `read_data` / `read_range` / `read_from_path` calls served
+    /// on this backend (and its clones) since creation. Paired with
+    /// [`Local::bytes_read`], this pins both the request count and the
+    /// exact byte range of a read path under test.
     pub fn read_calls(&self) -> u64 {
         self.read_calls.load(Ordering::Relaxed)
     }
@@ -211,6 +212,11 @@ impl Local {
     }
 
     /// Read data from a known path in the backend (not hash-derived).
+    ///
+    /// Counts against [`Local::read_calls`] and [`Local::bytes_read`]
+    /// exactly like a blob read, so a catalog read is visible in the same
+    /// observability counters. A missing file maps to
+    /// [`BluError::StorageFileNotFound`] rather than a raw `Io` error.
     pub async fn read_from_path(&self, path: &Path) -> Result<Vec<u8>, BluError> {
         self.transport
             .execute_bulk(|| self.read_from_path_once(path))
@@ -229,8 +235,32 @@ impl Local {
     /// it needs, so this uses the uncapped bulk path rather than the
     /// metadata wall clock.
     pub async fn list_blob_paths(&self) -> Result<Vec<PathBuf>, BluError> {
+        self.list_prefix(super::BLOB_PREFIX).await
+    }
+
+    /// List relative paths of files under `<prefix>/` in the datadir.
+    ///
+    /// Returned paths keep the `<prefix>/` component and are sorted
+    /// ascending. A missing prefix yields an empty vector rather than an
+    /// error, and dot-prefixed entries (such as `.blu-tmp-*` atomic-write
+    /// leftovers) are skipped. The prefix is trimmed of leading and
+    /// trailing `/`; an empty prefix or one containing `..` is rejected.
+    ///
+    /// Like [`Local::list_blob_paths`], the walk is allowed to take as
+    /// long as it needs, so it uses the uncapped bulk path.
+    pub async fn list_prefix(&self, prefix: &str) -> Result<Vec<PathBuf>, BluError> {
         self.transport
-            .execute_bulk(|| self.list_blob_paths_once())
+            .execute_bulk(|| self.list_prefix_once(prefix))
+            .await
+    }
+
+    /// Delete the file at `path` when it exists.
+    ///
+    /// A missing file is success, which makes crash-resumed sweeps safe to
+    /// rerun.
+    pub async fn delete_if_exists(&self, path: &Path) -> Result<(), BluError> {
+        self.transport
+            .execute_metadata(|| self.delete_if_exists_once(path))
             .await
     }
 
@@ -298,16 +328,38 @@ impl Local {
         Ok(())
     }
 
-    async fn read_from_path_once(&self, path: &Path) -> Result<Vec<u8>, BluError> {
+    async fn delete_if_exists_once(&self, path: &Path) -> Result<(), BluError> {
         let full_path = self.datadir.join(path);
-        Ok(tokio::fs::read(&full_path).await?)
+        match tokio::fs::remove_file(&full_path).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(BluError::Io(err)),
+        }
     }
 
-    async fn list_blob_paths_once(&self) -> Result<Vec<PathBuf>, BluError> {
+    async fn read_from_path_once(&self, path: &Path) -> Result<Vec<u8>, BluError> {
+        let full_path = self.datadir.join(path);
+        let data = tokio::fs::read(&full_path).await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                BluError::StorageFileNotFound {
+                    path: path.to_path_buf(),
+                }
+            } else {
+                BluError::Io(err)
+            }
+        })?;
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.bytes_read
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(data)
+    }
+
+    async fn list_prefix_once(&self, prefix: &str) -> Result<Vec<PathBuf>, BluError> {
         let datadir = self.datadir.clone();
-        tokio::task::spawn_blocking(move || list_blob_paths_sync(&datadir))
+        let prefix = prefix.to_string();
+        tokio::task::spawn_blocking(move || list_prefix_sync(&datadir, &prefix))
             .await
-            .map_err(|e| BluError::Internal(format!("list_blob_paths join: {}", e)))?
+            .map_err(|e| BluError::Internal(format!("list_prefix join: {}", e)))?
     }
 
     async fn stat_object_once(&self, path: &Path) -> Result<super::ObjectStat, BluError> {
@@ -322,6 +374,11 @@ impl Local {
                 BluError::Io(e)
             }
         })?;
+        let last_modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
         Ok(super::ObjectStat {
             path: path.to_path_buf(),
             storage_class: None,
@@ -329,18 +386,20 @@ impl Local {
             availability: super::ObjectAvailability::Available,
             restore_header: None,
             content_length: Some(meta.len()),
+            last_modified_ms,
         })
     }
 }
 
-fn list_blob_paths_sync(datadir: &Path) -> Result<Vec<PathBuf>, BluError> {
-    let blob_root = datadir.join(super::BLOB_PREFIX);
-    if !blob_root.exists() {
+fn list_prefix_sync(datadir: &Path, prefix: &str) -> Result<Vec<PathBuf>, BluError> {
+    let clean_prefix = super::clean_list_prefix(prefix)?;
+    let root = datadir.join(&clean_prefix);
+    if !root.exists() {
         return Ok(Vec::new());
     }
 
     let mut out = Vec::new();
-    let mut stack = vec![blob_root];
+    let mut stack = vec![root];
     while let Some(dir) = stack.pop() {
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| BluError::Internal(format!("read_dir {}: {}", dir.display(), e)))?;
@@ -354,7 +413,7 @@ fn list_blob_paths_sync(datadir: &Path) -> Result<Vec<PathBuf>, BluError> {
                 .map_err(|e| BluError::Internal(format!("file_type {}: {}", path.display(), e)))?;
 
             // Skip hidden entries (notably `.blu-tmp-*` atomic-write
-            // leftovers from a hard power-off); they are never blobs.
+            // leftovers from a hard power-off); they are never objects.
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
@@ -366,8 +425,8 @@ fn list_blob_paths_sync(datadir: &Path) -> Result<Vec<PathBuf>, BluError> {
             if !file_type.is_file() {
                 continue;
             }
-            // Strip datadir (not blob_root) so relative paths keep the
-            // blobs/ component and match `path_for` output.
+            // Strip datadir (not the prefix root) so relative paths keep
+            // their top-level component and match `path_for` output.
             let rel = path.strip_prefix(datadir).map_err(|e| {
                 BluError::Internal(format!(
                     "strip_prefix {} from {}: {}",
@@ -386,9 +445,10 @@ fn list_blob_paths_sync(datadir: &Path) -> Result<Vec<PathBuf>, BluError> {
 #[cfg(test)]
 mod test {
     use super::Local;
+    use crate::error::BluError;
     use crate::hash::{multihash, Hash};
     use crate::storage::{BackendKind, TransportConfig};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -522,5 +582,144 @@ mod test {
             .await
             .unwrap());
         assert_eq!(local.stat_calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_prefix_missing_directory_is_empty() {
+        let dir = tempdir().unwrap();
+        let backend = Local::new(dir.path());
+        assert!(backend.list_prefix("indexes").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_prefix_lists_only_the_requested_tree() {
+        let dir = tempdir().unwrap();
+        let backend = Local::new(dir.path());
+        for name in ["indexes/t000-aaaa.pack", "indexes/t001-bbbb.pack"] {
+            backend
+                .write_to_path(Path::new(name), b"pack")
+                .await
+                .unwrap();
+        }
+        backend
+            .write_to_path(Path::new("indexes/sub/t000-cccc.pack"), b"pack")
+            .await
+            .unwrap();
+        backend
+            .write_to_path(Path::new("indexes/.blu-tmp-leftover"), b"partial")
+            .await
+            .unwrap();
+        let hash = Hash::from(multihash(b"blob").to_bytes());
+        backend.write_data(&hash, b"blob".to_vec()).await.unwrap();
+
+        let expected = vec![
+            PathBuf::from("indexes/sub/t000-cccc.pack"),
+            PathBuf::from("indexes/t000-aaaa.pack"),
+            PathBuf::from("indexes/t001-bbbb.pack"),
+        ];
+        assert_eq!(backend.list_prefix("indexes").await.unwrap(), expected);
+        // Leading and trailing slashes are trimmed before walking.
+        assert_eq!(backend.list_prefix("/indexes/").await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn list_prefix_rejects_empty_and_parent_components() {
+        let dir = tempdir().unwrap();
+        let backend = Local::new(dir.path());
+
+        for prefix in ["", "/", "..", "indexes/../../keys"] {
+            let err = backend.list_prefix(prefix).await.unwrap_err();
+            assert!(
+                matches!(err, BluError::StorageError(_)),
+                "prefix {prefix:?} must be rejected, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_if_exists_tolerates_missing_and_removes_present() {
+        let dir = tempdir().unwrap();
+        let backend = Local::new(dir.path());
+        let rel = Path::new("indexes/t000-aaaa.pack");
+
+        // Missing is success, so a resumed sweep can rerun.
+        backend.delete_if_exists(rel).await.unwrap();
+        assert!(!dir.path().join(rel).exists());
+
+        backend.write_to_path(rel, b"pack").await.unwrap();
+        assert!(dir.path().join(rel).exists());
+
+        backend.delete_if_exists(rel).await.unwrap();
+        assert!(!dir.path().join(rel).exists());
+    }
+
+    #[tokio::test]
+    async fn read_from_path_counts_bytes_and_maps_not_found() {
+        let dir = tempdir().unwrap();
+        let backend = Local::new(dir.path());
+        let rel = Path::new("indexes/t000-aaaa.pack");
+        let payload = b"catalog pack bytes";
+        backend.write_to_path(rel, payload).await.unwrap();
+
+        let clone = backend.clone();
+        assert_eq!(clone.read_from_path(rel).await.unwrap(), payload);
+        assert_eq!(backend.read_calls(), 1);
+        assert_eq!(backend.bytes_read(), payload.len() as u64);
+
+        let err = backend
+            .read_from_path(Path::new("indexes/missing.pack"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BluError::StorageFileNotFound { .. }),
+            "expected StorageFileNotFound, got {err:?}"
+        );
+        assert_eq!(backend.read_calls(), 1, "a failed read must not count");
+    }
+
+    #[tokio::test]
+    async fn stat_object_reports_last_modified_ms() {
+        let dir = tempdir().unwrap();
+        let backend = Local::new(dir.path());
+        let rel = Path::new("indexes/t000-aaaa.pack");
+        backend.write_to_path(rel, b"pack").await.unwrap();
+
+        let expected_ms = std::fs::metadata(dir.path().join(rel))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let expected_ms = u64::try_from(expected_ms).unwrap();
+
+        let stat = backend.stat_object(rel).await.unwrap();
+        assert_eq!(stat.last_modified_ms, Some(expected_ms));
+    }
+
+    #[tokio::test]
+    async fn verify_object_size_checks_probed_length() {
+        let dir = tempdir().unwrap();
+        let backend = BackendKind::Local(Local::new(dir.path()));
+
+        let pack = Path::new("indexes/t000-aaaa.pack");
+        backend.write_to_path(pack, b"12345").await.unwrap();
+
+        backend.verify_object_size(pack, 5).await.unwrap();
+
+        let err = backend.verify_object_size(pack, 4).await.unwrap_err();
+        assert!(
+            matches!(err, BluError::StorageError(_)),
+            "expected StorageError, got {err:?}"
+        );
+
+        let err = backend
+            .verify_object_size(Path::new("indexes/missing.pack"), 5)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BluError::StorageFileNotFound { .. }),
+            "expected StorageFileNotFound, got {err:?}"
+        );
     }
 }

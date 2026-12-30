@@ -32,6 +32,7 @@ struct MockObject {
     storage_class: Option<String>,
     archive_status: Option<String>,
     restore_header: Option<String>,
+    last_modified: Option<String>,
 }
 
 #[derive(Default)]
@@ -43,6 +44,9 @@ struct MockInner {
     attempts: Mutex<HashMap<String, usize>>,
     /// `"METHOD key"` -> permanent error (status, code).
     overrides: Mutex<HashMap<String, (StatusCode, String)>>,
+    /// Page size the mock uses for ListObjectsV2 when set, so a test can
+    /// force a multi-page listing regardless of the caller's `max-keys`.
+    list_page_size: Mutex<Option<usize>>,
     latency: Mutex<Duration>,
     inflight: AtomicUsize,
     peak_inflight: AtomicUsize,
@@ -65,6 +69,10 @@ impl MockInner {
 
     fn set_latency(&self, latency: Duration) {
         *self.latency.lock().unwrap() = latency;
+    }
+
+    fn set_list_page_size(&self, page_size: usize) {
+        *self.list_page_size.lock().unwrap() = Some(page_size);
     }
 
     fn attempts(&self, method: &str, key: &str) -> usize {
@@ -219,11 +227,34 @@ async fn bucket_get(
     }
     let prefix = query.get("prefix").cloned().unwrap_or_default();
     let objects = state.objects.lock().unwrap();
-    let mut keys: Vec<&String> = objects.keys().filter(|k| k.starts_with(&prefix)).collect();
+    let mut keys: Vec<String> = objects
+        .keys()
+        .filter(|k| k.starts_with(&prefix))
+        .cloned()
+        .collect();
     keys.sort();
+
+    let requested_max = query
+        .get("max-keys")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1000);
+    let page_size = state
+        .list_page_size
+        .lock()
+        .unwrap()
+        .unwrap_or(requested_max)
+        .min(requested_max)
+        .max(1);
+    let start = query
+        .get("continuation-token")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let end = (start + page_size).min(keys.len());
+    let page = keys.get(start..end).unwrap_or(&[]);
+
     let mut contents = String::new();
-    for key in &keys {
-        let object = &objects[*key];
+    for key in page {
+        let object = &objects[key];
         contents.push_str(&format!(
             "<Contents><Key>{}</Key><Size>{}</Size>\
              <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
@@ -232,12 +263,18 @@ async fn bucket_get(
             object.data.len()
         ));
     }
+    let truncated = end < keys.len();
+    let next_token = if truncated {
+        format!("<NextContinuationToken>{end}</NextContinuationToken>")
+    } else {
+        String::new()
+    };
     xml_ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
          <ListBucketResult><Name>blu-test</Name><Prefix>{prefix}</Prefix>\
-         <KeyCount>{}</KeyCount><MaxKeys>1000</MaxKeys>\
-         <IsTruncated>false</IsTruncated>{contents}</ListBucketResult>",
-        keys.len()
+         <KeyCount>{}</KeyCount><MaxKeys>{requested_max}</MaxKeys>\
+         <IsTruncated>{truncated}</IsTruncated>{next_token}{contents}</ListBucketResult>",
+        page.len()
     ))
 }
 
@@ -325,6 +362,12 @@ async fn head_object(
         headers.insert(
             "x-amz-restore",
             restore.parse().expect("valid restore header"),
+        );
+    }
+    if let Some(last_modified) = &object.last_modified {
+        headers.insert(
+            header::LAST_MODIFIED,
+            last_modified.parse().expect("valid last-modified header"),
         );
     }
     resp
@@ -424,6 +467,11 @@ impl MockS3 {
 
     /// A backend wired to this server with the given policy.
     fn backend(&self, config: TransportConfig) -> AmazonS3 {
+        self.backend_with_prefix(None, config)
+    }
+
+    /// A backend wired to this server with a vault prefix in its key space.
+    fn backend_with_prefix(&self, prefix: Option<&str>, config: TransportConfig) -> AmazonS3 {
         use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 
         let sdk_config = aws_sdk_s3::Config::builder()
@@ -439,7 +487,12 @@ impl MockS3 {
             .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
             .build();
         let client = aws_sdk_s3::Client::from_conf(sdk_config);
-        AmazonS3::from_client("blu-test", None, client, Transport::new(config))
+        AmazonS3::from_client(
+            "blu-test",
+            prefix.map(PathBuf::from),
+            client,
+            Transport::new(config),
+        )
     }
 
     fn put(&self, key: &str, object: MockObject) {
@@ -567,6 +620,7 @@ async fn mock_stat_object_retries_transient_503() {
             storage_class: Some("INTELLIGENT_TIERING".to_string()),
             archive_status: Some("ARCHIVE_ACCESS".to_string()),
             restore_header: None,
+            last_modified: None,
         },
     );
     server.inner.inject_fault("HEAD", key, 1);
@@ -609,6 +663,97 @@ async fn mock_list_blob_paths_retries_transient_503() {
         ]
     );
     assert_eq!(server.inner.attempts("LIST", ""), 2);
+}
+
+#[tokio::test]
+async fn mock_list_prefix_indexes_excludes_blobs() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    server.put("indexes/t000-aaaa.pack", object(b"pack"));
+    server.put("indexes/t001-bbbb.pack", object(b"pack"));
+    server.put("blobs/6/aaa/aaabb/one", object(b"one"));
+    server.put("keys/kek.toml", object(b"kek"));
+
+    let paths = backend.list_prefix("indexes").await.unwrap();
+    assert_eq!(
+        paths,
+        vec![
+            PathBuf::from("indexes/t000-aaaa.pack"),
+            PathBuf::from("indexes/t001-bbbb.pack"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mock_list_prefix_indexes_strips_vault_prefix() {
+    let server = MockS3::start().await;
+    let backend = server.backend_with_prefix(Some("vaults/home"), fast_transport(2));
+    server.put("vaults/home/indexes/t000-aaaa.pack", object(b"pack"));
+    server.put("vaults/home/blobs/6/aaa/aaabb/one", object(b"one"));
+    server.put("other/indexes/t000-cccc.pack", object(b"pack"));
+
+    let paths = backend.list_prefix("indexes").await.unwrap();
+    assert_eq!(paths, vec![PathBuf::from("indexes/t000-aaaa.pack")]);
+}
+
+#[tokio::test]
+async fn mock_list_prefix_paginates_through_every_page() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let mut expected = Vec::new();
+    for i in 0..5 {
+        let key = format!("indexes/t00{i}-pack{i}.pack");
+        server.put(&key, object(b"pack"));
+        expected.push(PathBuf::from(key));
+    }
+    server.inner.set_list_page_size(2);
+
+    let paths = backend.list_prefix("indexes").await.unwrap();
+    assert_eq!(paths, expected);
+    assert_eq!(
+        server.inner.attempts("LIST", ""),
+        3,
+        "five objects at two per page take three LIST calls"
+    );
+}
+
+#[tokio::test]
+async fn mock_stat_object_reports_last_modified_ms() {
+    let server = MockS3::start().await;
+    let backend = server.backend(fast_transport(2));
+    let key = "indexes/t000-aaaa.pack";
+    server.put(
+        key,
+        MockObject {
+            data: b"pack".to_vec(),
+            last_modified: Some("Thu, 01 Jan 2026 00:00:00 GMT".to_string()),
+            ..MockObject::default()
+        },
+    );
+
+    let stat = backend.stat_object(Path::new(key)).await.unwrap();
+    // 2026-01-01T00:00:00Z in epoch milliseconds.
+    assert_eq!(stat.last_modified_ms, Some(1_767_225_600_000));
+}
+
+#[tokio::test]
+async fn mock_verify_object_size_checks_probed_length() {
+    let server = MockS3::start().await;
+    let backend = crate::storage::BackendKind::AmazonS3(server.backend(fast_transport(2)));
+    let key = "indexes/t000-aaaa.pack";
+    server.put(key, object(b"pack"));
+
+    backend.verify_object_size(Path::new(key), 4).await.unwrap();
+
+    let err = backend
+        .verify_object_size(Path::new(key), 5)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, BluError::StorageError(_)),
+        "expected StorageError, got {err:?}"
+    );
+    assert_eq!(server.inner.attempts("HEAD", key), 2);
 }
 
 #[tokio::test]

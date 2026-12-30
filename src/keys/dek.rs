@@ -157,16 +157,39 @@ impl Dek {
 
     /// Encrypt arbitrary data with this DEK using ChaCha20-Poly1305.
     ///
-    /// Returns `nonce (12) || ciphertext || tag (16)`.
+    /// Returns `nonce (12) || ciphertext || tag (16)`. The AEAD associated
+    /// data is empty; use [`encrypt_data_with_aad`](Self::encrypt_data_with_aad)
+    /// when the ciphertext must be bound to context such as a container
+    /// header.
     pub fn encrypt_data(&self, data: &[u8]) -> Result<Vec<u8>> {
+        self.encrypt_data_with_aad(data, &[])
+    }
+
+    /// Decrypt data that was encrypted with `encrypt_data()`.
+    ///
+    /// Expects `nonce (12) || ciphertext || tag (16)`.
+    pub fn decrypt_data(&self, data: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_data_with_aad(data, &[])
+    }
+
+    /// Encrypt arbitrary data with this DEK and authenticated associated data.
+    ///
+    /// Returns `nonce (12) || ciphertext || tag (16)`, with a fresh random
+    /// nonce per call. `aad` is authenticated but not encrypted, so a caller
+    /// can bind the ciphertext to a plaintext header (for example a format
+    /// magic and version) without storing the header twice. Decryption
+    /// requires the identical `aad`.
+    pub fn encrypt_data_with_aad(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         let cipher = ChaCha20Poly1305::new((&self.bytes).into());
 
         let mut nonce_bytes = [0u8; NONCE_SIZE];
         rand::fill(&mut nonce_bytes);
         let nonce = Nonce::from(nonce_bytes);
 
+        let payload = Payload { msg: data, aad };
+
         let ciphertext = cipher
-            .encrypt(&nonce, data)
+            .encrypt(&nonce, payload)
             .map_err(|e| BluError::EncryptionFailed(format!("DEK encrypt: {}", e)))?;
 
         let mut output = Vec::with_capacity(NONCE_SIZE + ciphertext.len());
@@ -176,10 +199,13 @@ impl Dek {
         Ok(output)
     }
 
-    /// Decrypt data that was encrypted with `encrypt_data()`.
+    /// Decrypt data that was encrypted with `encrypt_data_with_aad()`.
     ///
-    /// Expects `nonce (12) || ciphertext || tag (16)`.
-    pub fn decrypt_data(&self, data: &[u8]) -> Result<Vec<u8>> {
+    /// Expects `nonce (12) || ciphertext || tag (16)` and the same `aad`
+    /// used to seal it. A truncated buffer, a tampered ciphertext, or a
+    /// mismatched `aad` fails authentication and returns
+    /// [`BluError::DecryptionFailed`].
+    pub fn decrypt_data_with_aad(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         if data.len() < NONCE_SIZE + TAG_SIZE {
             return Err(BluError::DecryptionFailed(format!(
                 "ciphertext too short: {} bytes (minimum {})",
@@ -192,9 +218,14 @@ impl Dek {
         let nonce = Nonce::try_from(nonce_bytes)
             .map_err(|_| BluError::DecryptionFailed("DEK decrypt: bad nonce length".into()))?;
 
+        let payload = Payload {
+            msg: ciphertext_and_tag,
+            aad,
+        };
+
         let cipher = ChaCha20Poly1305::new((&self.bytes).into());
         cipher
-            .decrypt(&nonce, ciphertext_and_tag)
+            .decrypt(&nonce, payload)
             .map_err(|_| BluError::DecryptionFailed("DEK decrypt: authentication failed".into()))
     }
 
@@ -529,6 +560,80 @@ mod test {
         let dek = Dek::generate();
         let result = dek.decrypt_data(&[0u8; 10]);
         assert!(result.is_err());
+    }
+
+    /// A catalog pack header: `BLUI` magic followed by a little-endian
+    /// format version, the shape the pack envelope binds as AAD.
+    const PACK_AAD: &[u8] = b"BLUI\x04\x00";
+
+    #[test]
+    fn encrypt_decrypt_data_with_aad_round_trip() {
+        let dek = Dek::generate();
+        let plaintext = b"catalog pack plaintext";
+
+        let ciphertext = dek.encrypt_data_with_aad(plaintext, PACK_AAD).unwrap();
+        assert_eq!(ciphertext.len(), NONCE_SIZE + plaintext.len() + TAG_SIZE);
+
+        let decrypted = dek.decrypt_data_with_aad(&ciphertext, PACK_AAD).unwrap();
+        assert_eq!(&decrypted, plaintext);
+    }
+
+    #[test]
+    fn encrypt_decrypt_empty_data_with_aad() {
+        let dek = Dek::generate();
+
+        let ciphertext = dek.encrypt_data_with_aad(b"", PACK_AAD).unwrap();
+        assert_eq!(ciphertext.len(), NONCE_SIZE + TAG_SIZE);
+
+        let decrypted = dek.decrypt_data_with_aad(&ciphertext, PACK_AAD).unwrap();
+        assert!(decrypted.is_empty());
+    }
+
+    #[test]
+    fn decrypt_data_with_wrong_aad_fails() {
+        let dek = Dek::generate();
+        let ciphertext = dek.encrypt_data_with_aad(b"secret", PACK_AAD).unwrap();
+
+        // A different version byte in the AAD must not authenticate.
+        assert!(dek
+            .decrypt_data_with_aad(&ciphertext, b"BLUI\x05\x00")
+            .is_err());
+        // A different magic must not authenticate either.
+        assert!(dek
+            .decrypt_data_with_aad(&ciphertext, b"BLUJ\x04\x00")
+            .is_err());
+        // The empty AAD of the legacy path must not authenticate a bound box.
+        assert!(dek.decrypt_data_with_aad(&ciphertext, b"").is_err());
+        // The original AAD still works.
+        assert_eq!(
+            dek.decrypt_data_with_aad(&ciphertext, PACK_AAD).unwrap(),
+            b"secret"
+        );
+    }
+
+    #[test]
+    fn decrypt_data_with_aad_tampered_fails() {
+        let dek = Dek::generate();
+        let mut ciphertext = dek
+            .encrypt_data_with_aad(b"secret catalog body", PACK_AAD)
+            .unwrap();
+
+        // Flip a byte in the ciphertext body.
+        ciphertext[NONCE_SIZE + 2] ^= 0xFF;
+
+        assert!(dek.decrypt_data_with_aad(&ciphertext, PACK_AAD).is_err());
+    }
+
+    #[test]
+    fn decrypt_data_with_aad_truncated_fails() {
+        let dek = Dek::generate();
+
+        // Shorter than nonce plus tag: rejected before touching the cipher.
+        assert!(dek.decrypt_data_with_aad(&[0u8; 10], PACK_AAD).is_err());
+        // Exactly nonce plus tag but with no valid tag.
+        assert!(dek
+            .decrypt_data_with_aad(&[0u8; NONCE_SIZE + TAG_SIZE], PACK_AAD)
+            .is_err());
     }
 
     #[test]

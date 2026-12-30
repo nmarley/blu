@@ -576,6 +576,7 @@ mod test {
                 availability,
                 restore_header: None,
                 content_length: None,
+                last_modified_ms: None,
             },
         }
     }
