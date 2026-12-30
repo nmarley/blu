@@ -60,7 +60,18 @@ async fn repack(args: DefragBlobsArgs) -> Result<(), BluError> {
     // remote catalog no longer references them.
     push_indexes_or_fail(&cfg, &keys, args.backend.as_deref(), Some(&backend)).await?;
 
-    let blobs_deleted = delete_blobs_and_warn(&backend, &result.old_blobs).await;
+    // The merged catalog decides: a peer that still needs a chunk from a
+    // replaced blob makes the merge un-retire it, so it must survive.
+    let merged_blob = cfg.load_blob_index_or_default(&keys);
+    let old_blobs: Vec<PathBuf> = result
+        .old_blobs
+        .iter()
+        .filter(|p| {
+            merged_blob.retired_blobs.contains(*p) && !merged_blob.path_index.contains_key(*p)
+        })
+        .cloned()
+        .collect();
+    let blobs_deleted = delete_blobs_and_warn(&backend, &old_blobs).await;
 
     println!(
         "Repacked {} blob(s), moved {} chunks, deleted {} old blob(s)",
@@ -113,7 +124,18 @@ async fn upgrade_format(args: DefragBlobsArgs) -> Result<(), BluError> {
     // remote catalog no longer references them.
     push_indexes_or_fail(&cfg, &keys, args.backend.as_deref(), Some(&backend)).await?;
 
-    let blobs_deleted = delete_blobs_and_warn(&backend, &result.old_blobs).await;
+    // The merged catalog decides: a peer that still needs a chunk from a
+    // replaced blob makes the merge un-retire it, so it must survive.
+    let merged_blob = cfg.load_blob_index_or_default(&keys);
+    let old_blobs: Vec<PathBuf> = result
+        .old_blobs
+        .iter()
+        .filter(|p| {
+            merged_blob.retired_blobs.contains(*p) && !merged_blob.path_index.contains_key(*p)
+        })
+        .cloned()
+        .collect();
+    let blobs_deleted = delete_blobs_and_warn(&backend, &old_blobs).await;
 
     println!(
         "Upgraded {} blob(s) to v3, moved {} chunks, deleted {} old blob(s)",

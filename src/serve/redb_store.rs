@@ -74,6 +74,21 @@ const FILE_TIMES: TableDefinition<'_, &[u8], i64> = TableDefinition::new("file_t
 /// reanimate it.
 const DELETED_FILES: TableDefinition<'_, &[u8], i64> = TableDefinition::new("deleted_files");
 
+/// blob path -> (). Maps onto `BlobIndex::retired_blobs`: fully-dead
+/// blob paths that were retired locally. Repopulated from the catalog on
+/// every sync, and published with it so a peer cannot resurrect a chunk
+/// in a blob this daemon has retired.
+const RETIRED_BLOBS: TableDefinition<'_, &str, ()> = TableDefinition::new("retired_blobs");
+
+/// blob path -> (). The local durable post-flush delete queue: blob
+/// paths whose ciphertext must be removed from the backend once the
+/// catalog that no longer references them has been published. Unlike
+/// [`RETIRED_BLOBS`], this table is never cleared by a resync: it is
+/// this daemon's own outstanding work, and it must survive a crash so
+/// the delete is retried on the next flush.
+const PENDING_DELETE_BLOBS: TableDefinition<'_, &str, ()> =
+    TableDefinition::new("pending_delete_blobs");
+
 /// redb database handle held by the serve daemon for the lifetime of
 /// the process.
 pub struct RedbStore {
@@ -94,15 +109,19 @@ pub struct DeleteStats {
     /// including entries that became empty and were deleted.
     pub tags_touched: usize,
     /// Blob file paths that became fully dead (no surviving chunks)
-    /// as a result of this delete cascade. The caller should delete
-    /// these from the storage backend after the transaction commits.
+    /// as a result of this delete cascade. These are not deleted here:
+    /// they are queued in `retired_blobs` and `pending_delete_blobs` so
+    /// the ciphertext is only removed from the storage backend after the
+    /// catalog that no longer references it has been published. Removing
+    /// them earlier lets a concurrent peer or an unflushed delete pull
+    /// live ciphertext out from under the catalog.
     pub blobs_dead: Vec<std::path::PathBuf>,
 }
 
 impl RedbStore {
     /// Open an existing redb database, or create one at the given path
     /// if it does not exist. The parent directory must already exist.
-    /// All seven tables are created if they do not already exist.
+    /// All nine tables are created if they do not already exist.
     pub fn open(path: &Path) -> Result<Self, BluError> {
         let db = Database::create(path)?;
 
@@ -117,6 +136,8 @@ impl RedbStore {
             let _ = txn.open_table(BLOCK_INDEX)?;
             let _ = txn.open_table(FILE_TIMES)?;
             let _ = txn.open_table(DELETED_FILES)?;
+            let _ = txn.open_table(RETIRED_BLOBS)?;
+            let _ = txn.open_table(PENDING_DELETE_BLOBS)?;
         }
         txn.commit()?;
 
@@ -129,15 +150,20 @@ impl RedbStore {
     /// post-push path: after the merged indexes are published, redb is
     /// rebuilt from them so remote additions show up immediately.
     ///
-    /// Populates all seven tables: path_index, file_index, blob_index,
-    /// tag_index, block_index, file_times, and deleted_files.
+    /// Populates eight tables: path_index, file_index, blob_index,
+    /// tag_index, block_index, file_times, deleted_files, and
+    /// retired_blobs.
     ///
-    /// Every table is cleared inside the same write transaction before
-    /// the fresh rows are inserted. Inserting over the top is not
-    /// enough: a row that exists only in redb (a deleted file, a dead
-    /// path, an orphan block or blob, a stale tag, a superseded
+    /// Every one of those tables is cleared inside the same write
+    /// transaction before the fresh rows are inserted. Inserting over the
+    /// top is not enough: a row that exists only in redb (a deleted file,
+    /// a dead path, an orphan block or blob, a stale tag, a superseded
     /// tombstone) would survive the resync as a phantom the
     /// authoritative indexes no longer describe.
+    ///
+    /// `pending_delete_blobs` is deliberately exempt: it is this
+    /// daemon's own post-flush delete queue, not catalog content, and it
+    /// must survive the rebuild so an interrupted delete is retried.
     pub fn populate_from_indexes(
         &self,
         plain: &PlainIndex,
@@ -153,6 +179,7 @@ impl RedbStore {
             let mut block_table = txn.open_table(BLOCK_INDEX)?;
             let mut file_times_table = txn.open_table(FILE_TIMES)?;
             let mut deleted_table = txn.open_table(DELETED_FILES)?;
+            let mut retired_table = txn.open_table(RETIRED_BLOBS)?;
 
             // Clear first, in the same transaction, so the replace is
             // atomic with respect to readers and nothing stale survives.
@@ -163,6 +190,7 @@ impl RedbStore {
             block_table.retain(|_, _| false)?;
             file_times_table.retain(|_, _| false)?;
             deleted_table.retain(|_, _| false)?;
+            retired_table.retain(|_, _| false)?;
 
             for (file_hash, fileref) in plain.files_map_ref() {
                 let key = file_hash.to_bytes();
@@ -196,6 +224,10 @@ impl RedbStore {
             for (file_hash, ts) in &plain.deleted_files {
                 let key = file_hash.to_bytes();
                 deleted_table.insert(key.as_slice(), *ts)?;
+            }
+            for path in &blob.retired_blobs {
+                let path_str = path.to_string_lossy();
+                retired_table.insert(path_str.as_ref(), ())?;
             }
         }
         txn.commit()?;
@@ -496,9 +528,13 @@ impl RedbStore {
     /// Dead blob detection: when a chunk is removed from blob_index,
     /// its blob path is recorded. After all chunk removals, the method
     /// scans the surviving blob_index entries for each touched path. A
-    /// path with no surviving entries is fully dead and returned in
-    /// `DeleteStats::blobs_dead` so the caller can delete the blob file
-    /// from the storage backend after the transaction commits.
+    /// path with no surviving entries is fully dead: it is queued in
+    /// `retired_blobs` (published with the catalog) and in
+    /// `pending_delete_blobs` (this daemon's post-flush delete queue)
+    /// and returned in [`DeleteStats::blobs_dead`].
+    ///
+    /// Nothing is deleted from the storage backend here: the ciphertext
+    /// must outlive the catalog that still references it.
     ///
     /// Returns [`DeleteStats`] so the caller can log or surface the
     /// work performed. Returns `Ok(DeleteStats::default())` if the
@@ -560,6 +596,8 @@ impl RedbStore {
             let mut tag_table = txn.open_table(TAG_INDEX)?;
             let mut file_times_table = txn.open_table(FILE_TIMES)?;
             let mut deleted_table = txn.open_table(DELETED_FILES)?;
+            let mut retired_table = txn.open_table(RETIRED_BLOBS)?;
+            let mut pending_table = txn.open_table(PENDING_DELETE_BLOBS)?;
 
             let file_key = file_hash.to_bytes();
 
@@ -684,6 +722,13 @@ impl RedbStore {
                             }
                             for path in &touched_blob_paths {
                                 if !live_blob_paths.contains(path) {
+                                    // Queue the ciphertext for deletion
+                                    // after the catalog publish, and
+                                    // record the durable retirement so
+                                    // the publish itself carries it.
+                                    let path_str = path.to_string_lossy();
+                                    retired_table.insert(path_str.as_ref(), ())?;
+                                    pending_table.insert(path_str.as_ref(), ())?;
                                     stats.blobs_dead.push(path.clone());
                                 }
                             }
@@ -831,17 +876,75 @@ impl RedbStore {
         Ok(table.len()?)
     }
 
+    /// List the blob paths queued for post-flush deletion.
+    ///
+    /// These are fully-dead blobs whose ciphertext must be removed from
+    /// the storage backend only after the catalog that no longer
+    /// references them has been published. The queue is durable: it
+    /// survives a restart and is never cleared by a resync.
+    pub fn list_pending_delete_blobs(&self) -> Result<Vec<PathBuf>, BluError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(PENDING_DELETE_BLOBS)?;
+        let mut paths = Vec::new();
+        for item in table.iter()? {
+            let (key, _) = item?;
+            paths.push(PathBuf::from(key.value()));
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// Remove blob paths from the post-flush delete queue.
+    ///
+    /// Call after the backend delete settled for each path, whether the
+    /// ciphertext was removed, was already gone, or turned out to still
+    /// be live in the published catalog.
+    pub fn remove_pending_delete_blobs(&self, paths: &[PathBuf]) -> Result<(), BluError> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(PENDING_DELETE_BLOBS)?;
+            for path in paths {
+                let path_str = path.to_string_lossy();
+                table.remove(path_str.as_ref())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// List the blob paths this daemon has retired.
+    ///
+    /// Retired paths are fully-dead blobs whose ciphertext may still
+    /// exist on the backend. They are published with the catalog so a
+    /// peer cannot resurrect a chunk living in one of them, and are
+    /// un-retired by the merge when a peer still needs the blob.
+    pub fn list_retired_blobs(&self) -> Result<HashSet<PathBuf>, BluError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(RETIRED_BLOBS)?;
+        let mut paths = HashSet::new();
+        for item in table.iter()? {
+            let (key, _) = item?;
+            paths.insert(PathBuf::from(key.value()));
+        }
+        Ok(paths)
+    }
+
     /// Dump all redb tables back into in-memory index structs.
     ///
     /// This is the reverse of [`populate_from_indexes`]. It reads
-    /// every entry from all seven tables and reconstructs
-    /// `PlainIndex`, `BlobIndex`, and `TagIndex`. Used by the index
-    /// flush strategy to serialize redb state to encrypted CBOR and
-    /// push to the backend.
+    /// every entry from the tables that mirror catalog content and
+    /// reconstructs `PlainIndex`, `BlobIndex`, and `TagIndex`. Used by
+    /// the index flush strategy to serialize redb state to encrypted
+    /// CBOR and push to the backend.
+    ///
+    /// `pending_delete_blobs` is not catalog content and is not dumped;
+    /// it stays in redb until the backend delete settles.
     ///
     /// The returned `PlainIndex` carries `file_times` and
     /// `deleted_files` as well as `files` and `blocks`, so the published
-    /// index keeps its last-write-wins ordering data.
+    /// index keeps its last-write-wins ordering data. The returned
+    /// `BlobIndex` carries `retired_blobs`, so the published catalog
+    /// records which blobs are being retired.
     ///
     /// The returned `PlainIndex` has `updated_at` set to the current
     /// time, and `created_at` copied from the existing index if
@@ -882,6 +985,17 @@ impl RedbStore {
                 let chunk_hash = Hash::from(key_guard.value());
                 let location: BlobBlockLocation = deserialize_cbor(value_guard.value())?;
                 blob_index.add_chunk_location(&chunk_hash, &location);
+            }
+        }
+
+        // Dump retired_blobs -> BlobIndex.retired_blobs
+        {
+            let retired_table = txn.open_table(RETIRED_BLOBS)?;
+            for item in retired_table.iter()? {
+                let (key_guard, _) = item?;
+                blob_index
+                    .retired_blobs
+                    .insert(PathBuf::from(key_guard.value()));
             }
         }
 
@@ -1430,6 +1544,64 @@ mod test {
 
         // Plain index should round-trip too.
         assert_eq!(dumped_plain.files.len(), 2);
+    }
+
+    #[test]
+    fn retired_blobs_round_trip_and_pending_queue_survives_populate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(&tmp.path().join("retired.redb")).unwrap();
+
+        // Queue a pending delete, then populate with a catalog that
+        // retires a blob.
+        let pending = PathBuf::from("d/dead/pending");
+        {
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(PENDING_DELETE_BLOBS).unwrap();
+                let key = pending.to_string_lossy();
+                table.insert(key.as_ref(), ()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        assert_eq!(
+            store.list_pending_delete_blobs().unwrap(),
+            vec![pending.clone()]
+        );
+
+        let mut blob = test_blob_index();
+        let retired = PathBuf::from("d/dd4/dd4ce/retired");
+        blob.retired_blobs.insert(retired.clone());
+        store
+            .populate_from_indexes(&test_plain_index(), &blob, &test_tag_index())
+            .unwrap();
+
+        // Retirement mirrors the catalog...
+        assert_eq!(
+            store.list_retired_blobs().unwrap(),
+            HashSet::from([retired.clone()])
+        );
+        // ...and the pending queue is untouched by the resync.
+        assert_eq!(store.list_pending_delete_blobs().unwrap(), vec![pending]);
+
+        // Both survive a dump and a second population cycle.
+        let (_, dumped_blob, _) = store.dump_to_indexes().unwrap();
+        assert_eq!(dumped_blob.retired_blobs, HashSet::from([retired.clone()]));
+
+        store
+            .populate_from_indexes(&test_plain_index(), &dumped_blob, &test_tag_index())
+            .unwrap();
+        assert_eq!(
+            store.list_retired_blobs().unwrap(),
+            HashSet::from([retired])
+        );
+        assert_eq!(store.list_pending_delete_blobs().unwrap().len(), 1);
+
+        // Clearing the queue is explicit and idempotent.
+        let queued = store.list_pending_delete_blobs().unwrap();
+        store.remove_pending_delete_blobs(&queued).unwrap();
+        assert!(store.list_pending_delete_blobs().unwrap().is_empty());
+        store.remove_pending_delete_blobs(&queued).unwrap();
+        assert!(store.list_pending_delete_blobs().unwrap().is_empty());
     }
 
     #[test]

@@ -157,21 +157,47 @@ pub async fn rm(args: RmArgs) -> Result<(), BluError> {
     // Only now, with the catalog published, is it safe to delete blobs.
     // A crash or failure past this point leaves harmless orphans instead
     // of a catalog pointing at missing ciphertext.
-    let blobs_deleted = if dead_blob_paths.is_empty() {
-        0
-    } else {
-        let backend = backend.as_ref().expect("backend initialized above");
-        let mut paths: Vec<PathBuf> = dead_blob_paths.into_iter().collect();
+    //
+    // The merged catalog is the authority, not the local view: a peer
+    // that still references a chunk in one of these blobs makes the
+    // merge un-retire it and keep it live. Filtering here is what stops
+    // this device from deleting ciphertext another device still needs.
+    let merged_blob = cfg.load_blob_index_or_default(&keys);
+    let blobs_deleted = {
+        let mut paths: Vec<PathBuf> = dead_blob_paths
+            .into_iter()
+            .filter(|p| {
+                merged_blob.retired_blobs.contains(p) && !merged_blob.path_index.contains_key(p)
+            })
+            .collect();
         paths.sort();
-        delete_blobs_and_warn(backend, &paths).await
+        if paths.is_empty() {
+            0
+        } else {
+            let backend = backend.as_ref().expect("backend initialized above");
+            delete_blobs_and_warn(backend, &paths).await
+        }
     };
 
-    // `paths_to_delete` holds fully-dead blobs while `paths_to_repack`
+    // `retired_blobs` holds fully-dead blobs while `paths_to_repack`
     // holds partially-dead ones, so these two deletion sets are disjoint.
     let scrub_blobs_deleted = match repack_result.as_ref() {
         Some(result) => {
-            let backend = backend.as_ref().expect("backend initialized above");
-            delete_blobs_and_warn(backend, &result.old_blobs).await
+            let paths: Vec<PathBuf> = result
+                .old_blobs
+                .iter()
+                .filter(|p| {
+                    merged_blob.retired_blobs.contains(*p)
+                        && !merged_blob.path_index.contains_key(*p)
+                })
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                0
+            } else {
+                let backend = backend.as_ref().expect("backend initialized above");
+                delete_blobs_and_warn(backend, &paths).await
+            }
         }
         None => 0,
     };

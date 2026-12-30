@@ -9,7 +9,9 @@ use crate::blob::{BlobIndex, BLOB_INDEX_FILENAME};
 use crate::block::{PlainIndex, INDEX_FILENAME};
 use crate::dek_provider::DekProvider;
 use crate::error::{BluError, Result as BluResult};
-use crate::index_merge::{merge_blob_index, merge_plain_index, merge_tag_index, PathConflict};
+use crate::index_merge::{
+    merge_blob_index, merge_plain_index, merge_tag_index, reconcile_peer_live_blobs, PathConflict,
+};
 use crate::io::EncryptedSerializable;
 use crate::storage::{AmazonS3, BackendKind, Local, TransportConfig};
 use crate::tag::{TagIndex, TAG_INDEX_FILENAME};
@@ -678,7 +680,14 @@ impl Config {
             None => local_plain.clone(),
         };
         let blob = match &remote_blob {
-            Some(remote) => merge_blob_index(&local_blob, remote),
+            Some(remote) => {
+                let mut merged = merge_blob_index(&local_blob, remote);
+                // A local retirement is speculative: if the peer still
+                // needs a chunk from that blob, keep the blob alive
+                // instead of deleting ciphertext the peer references.
+                reconcile_peer_live_blobs(&plain, &mut merged, &local_blob, remote);
+                merged
+            }
             None => local_blob.clone(),
         };
         let tag = match &remote_tag {

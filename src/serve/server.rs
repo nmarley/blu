@@ -213,6 +213,17 @@ pub async fn serve(bind_addr: Option<String>, cache_blobs: Option<usize>) -> Res
                     preflight_cache: PreflightCache::new(),
                 };
 
+                // Retry the post-flush delete queue left over from a
+                // previous run. The catalog loaded here is the
+                // published one: a blob retired by a flushed index is
+                // unreferenced and safe to delete, while a blob from a
+                // delete that never flushed is still live in the
+                // catalog and is only cleared from the queue.
+                let synced_blob = state.cfg.load_blob_index_or_default(&state.keys);
+                if let Err(e) = drain_pending_deletes(&state, &synced_blob).await {
+                    warn!("startup blob delete drain failed: {}", e);
+                }
+
                 if sync_ready.set(state).is_err() {
                     warn!("serve state already set, sync result discarded");
                 }
@@ -466,23 +477,24 @@ fn resolve_path(
 }
 
 /// Run the delete cascade for the given `file_hash` against the redb
-/// index and the storage backend.
+/// index.
 ///
 /// Removes the FileRef, its path entries, decrements BlockRef
 /// references (removing chunks that become unreferenced from the blob
-/// index), strips the file from any tag_index entries, then deletes
-/// any fully-dead blob files from the storage backend.
+/// index), and strips the file from any tag_index entries. Blobs that
+/// become fully dead are queued rather than deleted here.
 ///
 /// `DeleteObject` calls this directly. The overwrite path
 /// (`put_object_full`) calls [`RedbStore::unlink_overwritten_path`]
 /// instead, because the path_index entry must survive repointing to
 /// the new file_hash.
 ///
-/// Backend blob deletion is best-effort: if a blob file cannot be
-/// deleted (e.g., transient S3 error), a warning is logged and the
-/// cascade continues. The redb index is already consistent; an
-/// orphaned blob is non-fatal and can be reclaimed by a future
-/// defrag pass.
+/// No ciphertext is removed from the storage backend here. Blobs that
+/// became fully dead are queued in `retired_blobs` /
+/// `pending_delete_blobs`, and [`drain_pending_deletes`] removes them
+/// after [`flush_indexes`] has published the catalog that no longer
+/// references them. Deleting earlier would let a concurrent peer, or an
+/// unflushed delete, pull live ciphertext out from under the catalog.
 ///
 /// Caller must already hold `ServeState::write_mutex`. Returns the
 /// [`DeleteStats`] produced by [`RedbStore::delete_object_index`].
@@ -492,35 +504,81 @@ async fn delete_file_cascade(
     path: &str,
 ) -> Result<crate::serve::redb_store::DeleteStats, BluError> {
     let stats = state.redb.delete_object_index(file_hash, path)?;
-    reclaim_dead_blobs(state, &stats.blobs_dead).await;
+    for blob_path in &stats.blobs_dead {
+        debug!(
+            "retired dead blob {} after deleting {} (deferred until the catalog publish)",
+            blob_path.display(),
+            path,
+        );
+    }
     Ok(stats)
 }
 
-/// Delete fully-dead blob files from the storage backend. The redb
-/// transaction that flagged these blobs as dead has already committed,
-/// so the index stays consistent even if a backend delete fails.
+/// Delete the blobs queued for post-flush deletion.
 ///
-/// Best-effort: a transient backend error is logged as a warning and
-/// the loop continues. The orphaned blob remains on the backend and
-/// can be reclaimed by a future defrag pass.
+/// Runs only after the catalog that no longer references these blobs has
+/// been published, so the decision to delete is made against
+/// `merged_blob`, the merged catalog, not the local view:
 ///
-/// Shared by [`delete_file_cascade`] (DeleteObject) and the overwrite
-/// path in [`put_object_full`] (after the new content commits and the
-/// old FileRef is unlinked).
-async fn reclaim_dead_blobs(state: &ServeState, blobs_dead: &[std::path::PathBuf]) {
-    for blob_path in blobs_dead {
+/// - A path that is retired in `merged_blob` and no longer has any
+///   `path_index` row is dead everywhere: delete it from the backend.
+/// - Any other path is either still live (a peer kept a chunk from it, so
+///   the merge un-retired it) or was never published (the daemon died
+///   before the flush wrote the retirement). Deleting it would destroy
+///   live ciphertext, so only the queue entry is cleared.
+///
+/// A backend error other than "already gone" leaves the path queued so
+/// the next flush retries it. This is best-effort: an orphaned blob is
+/// harmless and can be reclaimed by a future defrag pass.
+async fn drain_pending_deletes(
+    state: &ServeState,
+    merged_blob: &BlobIndex,
+) -> Result<(), BluError> {
+    let pending = state.redb.list_pending_delete_blobs()?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    let mut settled: Vec<std::path::PathBuf> = Vec::new();
+    let mut deleted = 0usize;
+    for blob_path in &pending {
+        let dead = merged_blob.retired_blobs.contains(blob_path)
+            && !merged_blob.path_index.contains_key(blob_path);
+        if !dead {
+            // Still live in the published catalog, or never published:
+            // drop the queue entry without touching the ciphertext.
+            settled.push(blob_path.clone());
+            continue;
+        }
+
         match state.backend.delete(blob_path).await {
-            Ok(()) => state.preflight_cache.invalidate(blob_path),
+            Ok(()) => {
+                state.preflight_cache.invalidate(blob_path);
+                settled.push(blob_path.clone());
+                deleted += 1;
+            }
+            Err(BluError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                state.preflight_cache.invalidate(blob_path);
+                settled.push(blob_path.clone());
+            }
             Err(e) => {
                 warn!(
-                    "failed to delete dead blob {} from backend: {} \
-                     (orphaned blob, will be reclaimed by defrag)",
+                    "failed to delete retired blob {} from backend: {} \
+                     (left queued for the next flush)",
                     blob_path.display(),
                     e,
                 );
             }
         }
     }
+
+    if !settled.is_empty() {
+        state.redb.remove_pending_delete_blobs(&settled)?;
+    }
+    if deleted > 0 {
+        info!("deleted {} retired blob(s) from the backend", deleted);
+    }
+    Ok(())
 }
 
 /// Build a streaming response body for a full-file GET.
@@ -1037,7 +1095,7 @@ async fn spool_and_put(state: &ServeState, key: &str, body: Body) -> Result<Hash
 
 /// Full PutObject pipeline: chunk, dedup, pack, encrypt, upload, and
 /// commit the new object from a file on disk, then unlink the old
-/// object's reference to this path and reclaim any blobs it left dead.
+/// object's reference to this path.
 ///
 /// Ordering (the fix for the non-atomic overwrite data-loss bug):
 ///
@@ -1045,8 +1103,10 @@ async fn spool_and_put(state: &ServeState, key: &str, body: Body) -> Result<Hash
 /// 2. Run [`put_object_inner_from_file`] to chunk, pack, encrypt,
 ///    upload, and commit the new FileRef, repointing `path_index[key]`
 ///    to the new file_hash.
-/// 3. Only after the new content commits, unlink the old FileRef and
-///    reclaim blobs the old content left dead from the backend.
+/// 3. Only after the new content commits, unlink the old FileRef. Blobs
+///    the old content left dead are queued for
+///    [`drain_pending_deletes`], which runs after [`flush_indexes`] has
+///    published the catalog.
 ///
 /// If the new content is byte-identical (`old_file_hash ==
 /// new_file_hash`) the unlink is skipped: dedup already found the
@@ -1064,7 +1124,13 @@ async fn put_object_full_from_file(
     if let Some(old_file_hash) = old_file_hash {
         if old_file_hash != new_file_hash {
             let stats = state.redb.unlink_overwritten_path(&old_file_hash, key)?;
-            reclaim_dead_blobs(state, &stats.blobs_dead).await;
+            for blob_path in &stats.blobs_dead {
+                debug!(
+                    "retired dead blob {} after overwriting {} (deferred until the catalog publish)",
+                    blob_path.display(),
+                    key,
+                );
+            }
         }
     }
     Ok(new_file_hash)
@@ -1257,10 +1323,11 @@ async fn delete_object_handler(
     }
 }
 
-/// Dump redb state to the on-disk indexes, publish them, then reload the
-/// merged result back into redb. Acquires `write_mutex` so it does not
-/// race with in-flight writes. Shared by the debounce task
-/// ([`schedule_flush`]) and the graceful-shutdown final flush.
+/// Dump redb state to the on-disk indexes, publish them, reload the
+/// merged result back into redb, then drain the post-flush delete queue.
+/// Acquires `write_mutex` so it does not race with in-flight writes.
+/// Shared by the debounce task ([`schedule_flush`]) and the
+/// graceful-shutdown final flush.
 ///
 /// Reads redb (no write transaction needed), constructs
 /// `(PlainIndex, BlobIndex, TagIndex)` via
@@ -1272,6 +1339,10 @@ async fn delete_object_handler(
 /// indexes, so the final reload matters: redb must be rebuilt from the
 /// merged indexes while `write_mutex` is still held, otherwise remote
 /// additions are visible on the backend but not to this daemon.
+///
+/// [`drain_pending_deletes`] runs last, against the merged catalog and
+/// still under `write_mutex`, so retired ciphertext is only removed
+/// after the catalog that no longer references it is published.
 async fn flush_indexes(state: &ServeState) -> Result<(), BluError> {
     let _guard = state.write_mutex.lock().await;
     let (plain, blob, tag) = state.redb.dump_to_indexes()?;
@@ -1289,6 +1360,10 @@ async fn flush_indexes(state: &ServeState) -> Result<(), BluError> {
     state
         .redb
         .populate_from_indexes(&merged_plain, &merged_blob, &merged_tag)?;
+
+    // The catalog that no longer references the retired blobs is now
+    // published, so their ciphertext can go.
+    drain_pending_deletes(state, &merged_blob).await?;
     Ok(())
 }
 
@@ -2118,6 +2193,12 @@ mod test {
         // handles.
         let blob_reader = EncBlobReader::new(keys.clone(), backend.clone());
 
+        // Point the local index directory at the tempdir so a flush in
+        // a test never writes into the working tree.
+        let mut cfg = Config::default();
+        cfg.set_basedir(tmp.path().to_path_buf());
+        std::fs::create_dir_all(cfg.idxdir()).unwrap();
+
         let state = ServeState {
             redb: Arc::new(store),
             bucket_name: "testvault".to_string(),
@@ -2126,7 +2207,7 @@ mod test {
                 .unwrap()
                 .naive_utc(),
             blob_reader: Arc::new(blob_reader),
-            cfg: Config::default(),
+            cfg,
             keys,
             backend,
             write_mutex: Mutex::new(()),
@@ -2970,6 +3051,12 @@ mod test {
 
         let blob_reader = EncBlobReader::new(keys.clone(), backend.clone());
 
+        // Point the local index directory at the tempdir so a flush in
+        // a test never writes into the working tree.
+        let mut cfg = Config::default();
+        cfg.set_basedir(tmp.path().to_path_buf());
+        std::fs::create_dir_all(cfg.idxdir()).unwrap();
+
         let state = ServeState {
             redb: Arc::new(store),
             bucket_name: "testvault".to_string(),
@@ -2978,7 +3065,7 @@ mod test {
                 .unwrap()
                 .naive_utc(),
             blob_reader: Arc::new(blob_reader),
-            cfg: Config::default(),
+            cfg,
             keys,
             backend,
             write_mutex: Mutex::new(()),
@@ -3063,6 +3150,12 @@ mod test {
 
         let blob_reader = EncBlobReader::new(keys.clone(), backend.clone());
 
+        // Point the local index directory at the tempdir so a flush in
+        // a test never writes into the working tree.
+        let mut cfg = Config::default();
+        cfg.set_basedir(tmp.path().to_path_buf());
+        std::fs::create_dir_all(cfg.idxdir()).unwrap();
+
         let state = ServeState {
             redb: Arc::new(store),
             bucket_name: "testvault".to_string(),
@@ -3071,7 +3164,7 @@ mod test {
                 .unwrap()
                 .naive_utc(),
             blob_reader: Arc::new(blob_reader),
-            cfg: Config::default(),
+            cfg,
             keys,
             backend,
             write_mutex: Mutex::new(()),
@@ -3220,8 +3313,12 @@ mod test {
         assert!(body.contains("NotReady"));
     }
 
+    /// A DELETE retires the dead blob but does not touch the backend
+    /// until the catalog that no longer references it is published. The
+    /// flush then deletes it, clears the queue, and does not resurrect
+    /// the chunk in either catalog.
     #[tokio::test]
-    async fn delete_object_removes_blob_from_backend() {
+    async fn delete_object_defers_blob_delete_until_after_flush() {
         let file_data: Vec<u8> = (0..512u32).map(|i| (i % 256) as u8).collect();
         let (state, _, blob_path) = data_state_with_blocks("unique.bin", &file_data).await;
 
@@ -3231,9 +3328,12 @@ mod test {
             "blob should exist before delete"
         );
 
-        // Clone the backend before the state is moved into the router.
         let backend = state.backend.clone();
-        let app = test_router(state);
+        let keys = state.keys.clone();
+        let scratch = state.cfg.basedir().join("probe");
+        let lock = Arc::new(OnceLock::new());
+        lock.set(state).unwrap();
+        let app = router_with_state(lock.clone());
 
         let response = app
             .oneshot(
@@ -3245,15 +3345,153 @@ mod test {
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
-        // The blob should be gone from the backend after deletion,
-        // because the file was the only consumer of its chunk.
+        let state = lock.get().expect("state stays ready");
+
+        // Before the flush the ciphertext must still be on the backend:
+        // the published catalog still references it, and another device
+        // may still need it.
+        assert!(
+            backend.exists(&blob_path).await.unwrap(),
+            "blob must survive until the catalog publish"
+        );
+        assert_eq!(
+            state.redb.list_pending_delete_blobs().unwrap(),
+            vec![blob_path.clone()],
+            "dead blob must be queued for post-flush deletion"
+        );
+        assert!(
+            state
+                .redb
+                .list_retired_blobs()
+                .unwrap()
+                .contains(&blob_path),
+            "dead blob must be retired in the local store"
+        );
+
+        flush_indexes(state).await.unwrap();
+
+        // After the publish the ciphertext is gone, the queue is empty,
+        // and nothing resurrected the chunk.
         assert!(
             !backend.exists(&blob_path).await.unwrap(),
-            "blob should be gone from backend after delete"
+            "retired blob must be gone from the backend after the flush"
         );
+        assert!(
+            state.redb.list_pending_delete_blobs().unwrap().is_empty(),
+            "the post-flush delete queue must be drained"
+        );
+        let (_, local_blob, _) = state.redb.dump_to_indexes().unwrap();
+        assert!(
+            !local_blob
+                .map
+                .values()
+                .any(|loc| loc.blob_path() == &blob_path),
+            "local catalog must not resurrect a chunk in the retired blob"
+        );
+        assert!(local_blob.retired_blobs.contains(&blob_path));
+
+        let (_, remote_blob, _) = remote_catalog(&backend, &keys, scratch).await;
+        assert!(
+            !remote_blob
+                .map
+                .values()
+                .any(|loc| loc.blob_path() == &blob_path),
+            "remote catalog must not resurrect a chunk in the retired blob"
+        );
+        assert!(remote_blob.retired_blobs.contains(&blob_path));
+    }
+
+    /// A PUT overwrite retires the old blob but leaves its ciphertext in
+    /// place until the flush publishes the new catalog.
+    #[tokio::test]
+    async fn put_object_overwrite_defers_old_blob_delete_until_after_flush() {
+        let original_data: Vec<u8> = (0..512u32).map(|i| (i % 256) as u8).collect();
+        let (state, _, blob_path) = data_state_with_blocks("overwrite.bin", &original_data).await;
+
+        // The blob should exist before overwrite.
+        assert!(
+            state.backend.exists(&blob_path).await.unwrap(),
+            "blob should exist before overwrite"
+        );
+
+        let backend = state.backend.clone();
+        let keys = state.keys.clone();
+        let scratch = state.cfg.basedir().join("probe");
+        let lock = Arc::new(OnceLock::new());
+        lock.set(state).unwrap();
+        let app = router_with_state(lock.clone());
+
+        // PUT different content to the same path.
+        let new_data: Vec<u8> = vec![0xFF; 300];
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/testvault/overwrite.bin")
+                    .body(Body::from(new_data.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // GET returns the new content.
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/testvault/overwrite.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_bytes(response.into_body()).await;
+        assert_eq!(body, new_data);
+
+        let state = lock.get().expect("state stays ready");
+        assert!(
+            backend.exists(&blob_path).await.unwrap(),
+            "old blob must survive until the catalog publish"
+        );
+        assert_eq!(
+            state.redb.list_pending_delete_blobs().unwrap(),
+            vec![blob_path.clone()],
+            "old blob must be queued for post-flush deletion"
+        );
+
+        flush_indexes(state).await.unwrap();
+
+        assert!(
+            !backend.exists(&blob_path).await.unwrap(),
+            "old blob should be gone after the flush"
+        );
+        assert!(state.redb.list_pending_delete_blobs().unwrap().is_empty());
+        let (_, local_blob, _) = state.redb.dump_to_indexes().unwrap();
+        assert!(
+            !local_blob
+                .map
+                .values()
+                .any(|loc| loc.blob_path() == &blob_path),
+            "local catalog must not resurrect a chunk in the overwritten blob"
+        );
+
+        let (remote_plain, remote_blob, _) = remote_catalog(&backend, &keys, scratch).await;
+        assert!(
+            !remote_blob
+                .map
+                .values()
+                .any(|loc| loc.blob_path() == &blob_path),
+            "remote catalog must not resurrect a chunk in the overwritten blob"
+        );
+        assert!(remote_blob.retired_blobs.contains(&blob_path));
+        assert!(remote_plain
+            .files_map_ref()
+            .values()
+            .any(|fr| fr.paths.contains(std::path::Path::new("overwrite.bin"))));
     }
 
     #[tokio::test]
@@ -3267,9 +3505,10 @@ mod test {
             "blob should exist before delete"
         );
 
-        // We need the backend handle after the router consumes state.
         let backend = state.backend.clone();
-        let app = test_router(state);
+        let lock = Arc::new(OnceLock::new());
+        lock.set(state).unwrap();
+        let app = router_with_state(lock.clone());
 
         // Delete file_a.bin.
         let response = app
@@ -3299,10 +3538,16 @@ mod test {
         assert_eq!(response.status(), StatusCode::OK);
 
         // The blob should still exist because file_b.bin still
-        // references the shared chunk.
+        // references the shared chunk, and it must not be queued for
+        // deletion either.
         assert!(
             backend.exists(&blob_path).await.unwrap(),
             "blob should still exist after deleting one of two sharing files"
+        );
+        let state = lock.get().expect("state stays ready");
+        assert!(
+            state.redb.list_pending_delete_blobs().unwrap().is_empty(),
+            "a still-referenced blob must not be queued for deletion"
         );
 
         // Now delete file_b.bin too.
@@ -3318,66 +3563,23 @@ mod test {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
+        // The blob is retired, but its ciphertext survives until the
+        // catalog publish.
+        let state = lock.get().expect("state stays ready");
+        assert_eq!(
+            state.redb.list_pending_delete_blobs().unwrap(),
+            vec![blob_path.clone()]
+        );
+        assert!(backend.exists(&blob_path).await.unwrap());
+
+        flush_indexes(state).await.unwrap();
+
         // Now the blob should be gone, as no files reference it.
         assert!(
             !backend.exists(&blob_path).await.unwrap(),
-            "blob should be gone after deleting both sharing files"
+            "blob should be gone after deleting both sharing files and flushing"
         );
-    }
-
-    #[tokio::test]
-    async fn put_object_overwrite_deletes_old_blob() {
-        let original_data: Vec<u8> = (0..512u32).map(|i| (i % 256) as u8).collect();
-        let (state, _, blob_path) = data_state_with_blocks("overwrite.bin", &original_data).await;
-
-        // The blob should exist before overwrite.
-        assert!(
-            state.backend.exists(&blob_path).await.unwrap(),
-            "blob should exist before overwrite"
-        );
-
-        // We need the backend and blob_path after the router consumes
-        // state.
-        let backend = state.backend.clone();
-        let app = test_router(state);
-
-        // PUT different content to the same path.
-        let new_data: Vec<u8> = vec![0xFF; 300];
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/testvault/overwrite.bin")
-                    .body(Body::from(new_data.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-
-        // GET should return the new content.
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/testvault/overwrite.bin")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = body_bytes(response.into_body()).await;
-        assert_eq!(body, new_data);
-
-        // The old blob should be deleted from the backend because
-        // the old file was the only consumer of its chunk and the
-        // overwrite cascade should have cleaned it up.
-        assert!(
-            !backend.exists(&blob_path).await.unwrap(),
-            "old blob should be gone after overwrite"
-        );
+        assert!(state.redb.list_pending_delete_blobs().unwrap().is_empty());
     }
 
     /// Overwriting a path with byte-identical content must be a true
@@ -3938,6 +4140,12 @@ mod test {
             )
             .unwrap();
 
+        // Point the local index directory at the tempdir so a flush in
+        // a test never writes into the working tree.
+        let mut cfg = Config::default();
+        cfg.set_basedir(tmp.path().to_path_buf());
+        std::fs::create_dir_all(cfg.idxdir()).unwrap();
+
         let state = ServeState {
             redb: Arc::new(store),
             bucket_name: "testvault".to_string(),
@@ -3946,7 +4154,7 @@ mod test {
                 .unwrap()
                 .naive_utc(),
             blob_reader: Arc::new(blob_reader),
-            cfg: Config::default(),
+            cfg,
             keys,
             backend,
             write_mutex: Mutex::new(()),
@@ -4170,7 +4378,10 @@ mod test {
     async fn delete_dedup_path_preserves_other_path_then_last_drops_blob() {
         let state = empty_state();
         let redb = state.redb.clone();
-        let app = test_router(state);
+        let backend = state.backend.clone();
+        let lock = Arc::new(OnceLock::new());
+        lock.set(state).unwrap();
+        let app = router_with_state(lock.clone());
 
         let file_data: Vec<u8> = (0..512u32).map(|i| (i % 256) as u8).collect();
 
@@ -4287,6 +4498,19 @@ mod test {
             0,
             "blob index must be empty after deleting last path"
         );
+
+        // The ciphertext is still on the backend until the publish.
+        let state = lock.get().expect("state stays ready");
+        let pending = state.redb.list_pending_delete_blobs().unwrap();
+        assert_eq!(pending.len(), 1, "the dead blob must be queued");
+
+        flush_indexes(state).await.unwrap();
+
+        assert!(
+            !backend.exists(&pending[0]).await.unwrap(),
+            "the dead blob must be gone from the backend after the flush"
+        );
+        assert!(state.redb.list_pending_delete_blobs().unwrap().is_empty());
     }
 
     /// Stage 5f.6 (full): Flush after a router-driven PUT. PUT a file
@@ -4851,6 +5075,186 @@ mod test {
             .unwrap()
             .is_none());
         assert!(state.redb.get_fileref(&doomed_hash).unwrap().is_none());
+    }
+
+    /// Build a vault whose single file's chunk lives in one blob, publish
+    /// the catalog, and return the handles a restart would reuse.
+    async fn published_single_blob_vault(
+        root: &std::path::Path,
+    ) -> (DekProvider, BackendKind, std::path::PathBuf) {
+        let backend = BackendKind::Local(Local::new(root.join("remote")));
+        let keys = test_keys();
+        let cfg = crash_vault_config(root);
+        std::fs::create_dir_all(cfg.idxdir()).unwrap();
+
+        let file_data = b"crash recovery content".to_vec();
+        let mut blob_idx = BlobIndex::new();
+        let mut blob_buf = crate::blob::BlobBuffer::new(&backend, keys.clone());
+        blob_buf.add_chunk(&file_data, &mut blob_idx).await.unwrap();
+        blob_buf.finalize(&mut blob_idx).await.unwrap();
+
+        let chunk_hash = Hash::from(hash::multihash(&file_data).to_bytes());
+        let location = blob_idx.map.get(&chunk_hash).unwrap().clone();
+        let blob_path = location.blob_path().clone();
+
+        let file_hash = Hash::from(hash::multihash(b"crash-file").to_bytes());
+        let mut plain = PlainIndex::new_empty();
+        plain.files.insert(
+            file_hash.clone(),
+            FileRef {
+                chunkmetas: vec![ChunkMeta {
+                    hash: chunk_hash.clone(),
+                    size: file_data.len(),
+                }],
+                paths: HashSet::from([PathBuf::from("doomed.txt")]),
+            },
+        );
+        let mut blockref = BlockRef::new();
+        blockref.references.insert(file_hash, location.position);
+        plain.blocks.insert(chunk_hash, blockref);
+
+        cfg.write_plain_index(&plain, &keys).unwrap();
+        cfg.write_blob_index(&blob_idx, &keys).unwrap();
+        cfg.write_tag_index(&TagIndex::new(), &keys).unwrap();
+        cfg.push_indexes(&backend).await.unwrap();
+
+        (keys, backend, blob_path)
+    }
+
+    /// The vault config a restart would read for `published_single_blob_vault`.
+    fn crash_vault_config(root: &std::path::Path) -> Config {
+        let mut cfg = Config::default();
+        cfg.set_basedir(root.join("vault"));
+        cfg
+    }
+
+    /// Reopen the local redb from the published catalog, exactly as the
+    /// `blu serve` startup sync does.
+    async fn reopen_state(cfg: Config, keys: &DekProvider, backend: &BackendKind) -> ServeState {
+        let (cfg, keys, backend, store, updated_at, blob_reader) =
+            index_sync::sync_from_backend(cfg, keys.clone(), backend.clone(), None)
+                .await
+                .unwrap();
+        ServeState {
+            redb: Arc::new(store),
+            bucket_name: "testvault".to_string(),
+            index_updated_at: updated_at,
+            blob_reader: Arc::new(blob_reader),
+            cfg,
+            keys,
+            backend,
+            write_mutex: Mutex::new(()),
+            flush_timer: Mutex::new(None),
+            multipart_uploads: Mutex::new(HashMap::new()),
+            preflight_cache: PreflightCache::new(),
+        }
+    }
+
+    /// A DELETE that never flushed must not cost live ciphertext: the
+    /// published catalog still references the blob, so the startup drain
+    /// only clears the queue entry and leaves the blob alone.
+    #[tokio::test]
+    async fn startup_drain_keeps_blob_from_unflushed_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (keys, backend, blob_path) = published_single_blob_vault(tmp.path()).await;
+
+        let state = reopen_state(crash_vault_config(tmp.path()), &keys, &backend).await;
+        let file_hash = state
+            .redb
+            .get_file_hash_by_path("doomed.txt")
+            .unwrap()
+            .unwrap();
+        let stats = state
+            .redb
+            .delete_object_index(&file_hash, "doomed.txt")
+            .unwrap();
+        assert_eq!(stats.blobs_dead, vec![blob_path.clone()]);
+        assert!(backend.exists(&blob_path).await.unwrap());
+
+        // Crash before the flush publishes anything.
+        drop(state);
+
+        let state = reopen_state(crash_vault_config(tmp.path()), &keys, &backend).await;
+        assert_eq!(
+            state.redb.list_pending_delete_blobs().unwrap(),
+            vec![blob_path.clone()],
+            "the post-flush delete queue must survive the restart"
+        );
+        assert!(
+            !state
+                .redb
+                .list_retired_blobs()
+                .unwrap()
+                .contains(&blob_path),
+            "the resync must rebuild retirement from the published catalog"
+        );
+
+        let synced_blob = state.cfg.load_blob_index_or_default(&state.keys);
+        assert!(synced_blob.path_index.contains_key(&blob_path));
+        drain_pending_deletes(&state, &synced_blob).await.unwrap();
+
+        assert!(
+            backend.exists(&blob_path).await.unwrap(),
+            "an unflushed delete must never delete live ciphertext"
+        );
+        assert!(state.redb.list_pending_delete_blobs().unwrap().is_empty());
+    }
+
+    /// A DELETE whose retirement did reach the published catalog is safe
+    /// to finish after a crash: the startup drain deletes the retired,
+    /// unreferenced blob.
+    #[tokio::test]
+    async fn startup_drain_deletes_blob_from_flushed_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (keys, backend, blob_path) = published_single_blob_vault(tmp.path()).await;
+
+        let state = reopen_state(crash_vault_config(tmp.path()), &keys, &backend).await;
+        let file_hash = state
+            .redb
+            .get_file_hash_by_path("doomed.txt")
+            .unwrap()
+            .unwrap();
+        state
+            .redb
+            .delete_object_index(&file_hash, "doomed.txt")
+            .unwrap();
+
+        // Publish the catalog, then crash before the drain runs.
+        let (plain, blob, tag) = state.redb.dump_to_indexes().unwrap();
+        state.cfg.write_plain_index(&plain, &state.keys).unwrap();
+        state.cfg.write_blob_index(&blob, &state.keys).unwrap();
+        state.cfg.write_tag_index(&tag, &state.keys).unwrap();
+        crate::cli::helpers::push_indexes_or_fail(
+            &state.cfg,
+            &state.keys,
+            None,
+            Some(&state.backend),
+        )
+        .await
+        .unwrap();
+        assert!(
+            backend.exists(&blob_path).await.unwrap(),
+            "the crash must land before the drain deletes anything"
+        );
+
+        drop(state);
+
+        let state = reopen_state(crash_vault_config(tmp.path()), &keys, &backend).await;
+        assert_eq!(
+            state.redb.list_pending_delete_blobs().unwrap(),
+            vec![blob_path.clone()]
+        );
+
+        let synced_blob = state.cfg.load_blob_index_or_default(&state.keys);
+        assert!(synced_blob.retired_blobs.contains(&blob_path));
+        assert!(!synced_blob.path_index.contains_key(&blob_path));
+        drain_pending_deletes(&state, &synced_blob).await.unwrap();
+
+        assert!(
+            !backend.exists(&blob_path).await.unwrap(),
+            "a blob retired by the published catalog must be deleted on restart"
+        );
+        assert!(state.redb.list_pending_delete_blobs().unwrap().is_empty());
     }
 
     /// A multi-chunk file served through an open-ended range must

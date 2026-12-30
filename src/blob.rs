@@ -1010,13 +1010,18 @@ pub async fn rewrite_blobs(
     blob_buf.finalize(idx).await?;
 
     // Schedule the replaced blob paths for deletion, filtered so a path
-    // that is once again live (defense in depth) is never removed.
+    // that is once again live (defense in depth) is never removed. The
+    // retirement is recorded on the index so it travels with the
+    // catalog push and survives a merge that still lists the old blob.
     let blobs_repacked = candidates.len();
     let mut old_blobs: Vec<PathBuf> = candidates
         .into_iter()
         .filter(|p| !idx.path_index.contains_key(p))
         .collect();
     old_blobs.sort();
+    for path in &old_blobs {
+        idx.retired_blobs.insert(path.clone());
+    }
 
     Ok(RepackResult {
         blobs_repacked,
@@ -1060,12 +1065,21 @@ pub struct BlobIndex {
     // TODO: not pub
     /// A set of paths to delete from storage backend, which have been removed
     /// from the map and path_index already
+    #[serde(default)]
     pub paths_to_delete: HashSet<PathBuf>,
     /// Blob paths that still contain live chunks but have had at least one
     /// chunk removed. These are candidates for repacking by `defrag-blobs`
     /// or `rm --scrub`.
     #[serde(default)]
     pub paths_to_repack: HashSet<PathBuf>,
+    /// Blob paths whose last live chunk is gone and whose ciphertext must
+    /// disappear once the catalog that no longer references them has been
+    /// published. Unlike `paths_to_delete`, entries here are durable: they
+    /// survive a local drain, a restart, and a merge, so a concurrent peer
+    /// cannot resurrect a chunk in a blob that is being retired. A path is
+    /// only removed once a peer demonstrably still needs it.
+    #[serde(default)]
+    pub retired_blobs: HashSet<PathBuf>,
 }
 
 impl BlobIndex {
@@ -1076,6 +1090,7 @@ impl BlobIndex {
             path_index: HashMap::new(),
             paths_to_delete: HashSet::new(),
             paths_to_repack: HashSet::new(),
+            retired_blobs: HashSet::new(),
         }
     }
 
@@ -1094,9 +1109,11 @@ impl BlobIndex {
     ///
     /// Removes the chunk from both the chunk-to-location map and the
     /// path index. When the last live chunk in a blob is removed, the
-    /// blob path is added to `paths_to_delete` so the caller can
-    /// delete it from the storage backend. Partially-dead blobs (still
-    /// containing other live chunks) are left for defrag to repack.
+    /// blob path is recorded in `retired_blobs` (the durable record that
+    /// travels with the catalog) and in `paths_to_delete` so the caller
+    /// can delete it from the storage backend once the catalog is
+    /// published. Partially-dead blobs (still containing other live
+    /// chunks) are left for defrag to repack.
     pub fn delete_chunk(&mut self, chunk_hash: &Hash) -> Result<(), BluError> {
         let location = self
             .map
@@ -1121,8 +1138,10 @@ impl BlobIndex {
         self.map.remove(chunk_hash);
 
         if blob_fully_dead {
-            // Every chunk is gone; mark for backend deletion.
+            // Every chunk is gone; mark for backend deletion and record
+            // the durable retirement that is pushed with the catalog.
             self.paths_to_delete.insert(blob_path.clone());
+            self.retired_blobs.insert(blob_path.clone());
             // No longer a repack candidate since it will be deleted.
             self.paths_to_repack.remove(&blob_path);
         } else {
@@ -1240,6 +1259,54 @@ mod test {
 
         assert_eq!(loc, loc2);
         assert_eq!(loc2.compressed_end, Some(1_000_000));
+    }
+
+    #[test]
+    fn blob_index_v3_cbor_back_compat() {
+        // A blob index written before `paths_to_repack` and
+        // `retired_blobs` existed must still load: #[serde(default)] on
+        // both fields has to reconstruct them as empty sets.
+        #[derive(serde::Serialize)]
+        struct LegacyBlobIndex {
+            map: HashMap<Hash, BlobBlockLocation>,
+            path_index: HashMap<PathBuf, HashSet<Hash>>,
+            paths_to_delete: HashSet<PathBuf>,
+        }
+
+        let chunk =
+            Hash::from("1e20f318b25054669ac121aa0f51da7fae3415bc46ec1f80b6ccf7c60d1aaa62ea02");
+        let blob_path = PathBuf::from("d/dd4/dd4ce/dd4ce38e");
+        let location = BlobBlockLocation::new_v3(
+            blob_path.clone(),
+            Position {
+                offset: 0,
+                size: 4096,
+            },
+            4096,
+        );
+
+        let mut map = HashMap::new();
+        map.insert(chunk.clone(), location);
+        let mut path_index: HashMap<PathBuf, HashSet<Hash>> = HashMap::new();
+        path_index.insert(blob_path.clone(), HashSet::from([chunk.clone()]));
+        let mut paths_to_delete = HashSet::new();
+        paths_to_delete.insert(PathBuf::from("d/dead"));
+
+        let legacy = LegacyBlobIndex {
+            map,
+            path_index,
+            paths_to_delete: paths_to_delete.clone(),
+        };
+        let mut buf = Vec::new();
+        ciborium::into_writer(&legacy, &mut buf).unwrap();
+
+        let idx: BlobIndex = ciborium::from_reader(&buf[..]).unwrap();
+        assert_eq!(idx.count_chunks_indexed(), 1);
+        assert!(idx.has_chunk(&chunk));
+        assert!(idx.path_index.contains_key(&blob_path));
+        assert_eq!(idx.paths_to_delete, paths_to_delete);
+        assert!(idx.paths_to_repack.is_empty());
+        assert!(idx.retired_blobs.is_empty());
     }
 
     fn test_keys() -> DekProvider {

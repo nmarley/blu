@@ -135,16 +135,37 @@ pub fn merge_tag_index(local: &TagIndex, remote: &TagIndex) -> TagIndex {
 /// Merge two blob indexes by chunk-hash union.
 ///
 /// When both sides list the same chunk hash, the local location is kept.
+/// `retired_blobs` is the union of both sides and wins over stale chunk
+/// entries: every chunk and `path_index` row belonging to a retired blob
+/// is purged, and a remote chunk is never merged in while its blob is
+/// retired. That stops a peer that still lists a deleted chunk from
+/// resurrecting it on the next push.
+///
 /// `paths_to_delete` / `paths_to_repack` are unioned, then scrubbed so a
-/// path that still has live chunks is not marked for deletion.
+/// path that still has live chunks is not marked for deletion and a
+/// retired path is not queued for repacking.
 pub fn merge_blob_index(local: &BlobIndex, remote: &BlobIndex) -> BlobIndex {
     let mut out = local.clone();
 
+    let mut retired: HashSet<PathBuf> = local.retired_blobs.clone();
+    retired.extend(remote.retired_blobs.iter().cloned());
+
+    // Purge every chunk that lived in a retired blob, and the blob's
+    // own path_index row. A remote copy of the same chunk is filtered
+    // out below because its location points at a retired path.
+    for path in &retired {
+        out.path_index.remove(path);
+    }
+    out.map
+        .retain(|_, location| !retired.contains(location.blob_path()));
+
     for (chunk_hash, location) in &remote.map {
-        if !out.has_chunk(chunk_hash) {
+        if !out.has_chunk(chunk_hash) && !retired.contains(location.blob_path()) {
             out.add_chunk_location(chunk_hash, location);
         }
     }
+
+    out.retired_blobs = retired;
 
     out.paths_to_delete
         .extend(remote.paths_to_delete.iter().cloned());
@@ -153,10 +174,69 @@ pub fn merge_blob_index(local: &BlobIndex, remote: &BlobIndex) -> BlobIndex {
 
     out.paths_to_delete
         .retain(|p| !out.path_index.contains_key(p));
-    out.paths_to_repack
-        .retain(|p| out.path_index.contains_key(p) && !out.paths_to_delete.contains(p));
+    out.paths_to_repack.retain(|p| {
+        out.path_index.contains_key(p)
+            && !out.paths_to_delete.contains(p)
+            && !out.retired_blobs.contains(p)
+    });
 
     out
+}
+
+/// Restore chunks that a peer still needs from a blob this device retired.
+///
+/// This handles the concurrent multi-device case where the local device
+/// deleted a file and speculatively added blob `B` to
+/// [`BlobIndex::retired_blobs`] (but has not deleted it from the backend
+/// yet), while a peer concurrently added or retained a file in
+/// `merged_plain` whose chunks live in `B` on `remote_blob`, and `B` is
+/// not retired on the remote side.
+///
+/// Without this, [`merge_blob_index`] would honor the local retirement
+/// and drop the peer's chunk entries, leaving the merged plain index
+/// referencing ciphertext that no longer appears in the catalog. Here
+/// every such chunk is re-added from `remote_blob`, the blob is removed
+/// from `retired_blobs` and `paths_to_delete`, and a blob that is still
+/// missing some of the remote's chunks is queued for repacking instead
+/// of deletion.
+///
+/// Must run on the merged plain index and merged blob index produced by
+/// [`merge_plain_index`] and [`merge_blob_index`].
+pub fn reconcile_peer_live_blobs(
+    merged_plain: &PlainIndex,
+    merged_blob: &mut BlobIndex,
+    local_blob: &BlobIndex,
+    remote_blob: &BlobIndex,
+) {
+    let mut restored_paths: HashSet<PathBuf> = HashSet::new();
+
+    for chunk_hash in merged_plain.blocks_map_ref().keys() {
+        if merged_blob.has_chunk(chunk_hash) {
+            continue;
+        }
+        let Some(location) = remote_blob.map.get(chunk_hash) else {
+            continue;
+        };
+        let path = location.blob_path();
+        if local_blob.retired_blobs.contains(path) && !remote_blob.retired_blobs.contains(path) {
+            merged_blob.add_chunk_location(chunk_hash, location);
+            merged_blob.retired_blobs.remove(path);
+            merged_blob.paths_to_delete.remove(path);
+            merged_blob.paths_to_repack.remove(path);
+            restored_paths.insert(path.clone());
+        }
+    }
+
+    // A restored blob may still be missing chunks the peer left
+    // unreferenced, which makes it partially dead: repack it rather than
+    // delete it.
+    for path in restored_paths {
+        let remote_chunks = remote_blob.path_index.get(&path).map_or(0, |c| c.len());
+        let merged_chunks = merged_blob.path_index.get(&path).map_or(0, |c| c.len());
+        if remote_chunks > merged_chunks {
+            merged_blob.paths_to_repack.insert(path);
+        }
+    }
 }
 
 fn detect_path_conflicts(index: &PlainIndex) -> Vec<PathConflict> {
@@ -463,6 +543,135 @@ mod test {
         let merged = merge_blob_index(&local, &remote);
         assert!(!merged.paths_to_delete.contains(Path::new("still-live")));
         assert!(merged.paths_to_delete.contains(Path::new("already-gone")));
+    }
+
+    #[test]
+    fn merge_blob_local_retired_suppresses_remote_resurrection() {
+        // Local deleted the blob; remote still lists its chunk.
+        let mut local = BlobIndex::new();
+        local.retired_blobs.insert(PathBuf::from("blob-b"));
+
+        let chunk = h("shared-chunk");
+        let mut remote = BlobIndex::new();
+        remote.add_chunk_location(&chunk, &loc("blob-b", 0));
+
+        let merged = merge_blob_index(&local, &remote);
+        assert!(
+            !merged.has_chunk(&chunk),
+            "a retired blob's chunk must not be resurrected from remote"
+        );
+        assert!(!merged.path_index.contains_key(Path::new("blob-b")));
+        assert!(merged.retired_blobs.contains(Path::new("blob-b")));
+    }
+
+    #[test]
+    fn merge_blob_remote_retired_purges_stale_local_entry() {
+        // Remote retired the blob; local still lists its chunk.
+        let chunk = h("stale-chunk");
+        let mut local = BlobIndex::new();
+        local.add_chunk_location(&chunk, &loc("blob-b", 0));
+        assert!(local.path_index.contains_key(Path::new("blob-b")));
+
+        let mut remote = BlobIndex::new();
+        remote.retired_blobs.insert(PathBuf::from("blob-b"));
+
+        let merged = merge_blob_index(&local, &remote);
+        assert!(
+            !merged.has_chunk(&chunk),
+            "a remotely retired blob must purge the stale local chunk"
+        );
+        assert!(!merged.path_index.contains_key(Path::new("blob-b")));
+        assert!(merged.retired_blobs.contains(Path::new("blob-b")));
+    }
+
+    #[test]
+    fn merge_blob_retired_scrubs_repack_queue() {
+        // A retired path must never be queued for repacking, and a path
+        // that still has live chunks must stay.
+        let mut local = BlobIndex::new();
+        local.add_chunk_location(&h("live"), &loc("live-blob", 0));
+        local.retired_blobs.insert(PathBuf::from("retired-blob"));
+        local.paths_to_repack.insert(PathBuf::from("retired-blob"));
+        local.paths_to_repack.insert(PathBuf::from("live-blob"));
+
+        let mut remote = BlobIndex::new();
+        remote.paths_to_repack.insert(PathBuf::from("retired-blob"));
+
+        let merged = merge_blob_index(&local, &remote);
+        assert!(
+            !merged.paths_to_repack.contains(Path::new("retired-blob")),
+            "retired blob must be scrubbed from the repack queue"
+        );
+        assert!(
+            merged.paths_to_repack.contains(Path::new("live-blob")),
+            "a live blob must stay in the repack queue"
+        );
+    }
+
+    #[test]
+    fn reconcile_peer_live_blobs_restores_concurrent_peer_chunk_and_unretires_blob() {
+        // Local deleted its file and retired blob-b; a peer kept a file
+        // whose chunk lives in blob-b and never retired it.
+        let plain = plain_with(vec![file_ref("c", &["peer.txt"])], 100, 200);
+        let chunk = h("c");
+
+        let mut local_blob = BlobIndex::new();
+        local_blob.retired_blobs.insert(PathBuf::from("blob-b"));
+
+        let mut remote_blob = BlobIndex::new();
+        remote_blob.add_chunk_location(&chunk, &loc("blob-b", 0));
+
+        let mut merged = merge_blob_index(&local_blob, &remote_blob);
+        assert!(!merged.has_chunk(&chunk));
+
+        reconcile_peer_live_blobs(&plain, &mut merged, &local_blob, &remote_blob);
+
+        assert!(
+            merged.has_chunk(&chunk),
+            "peer-referenced chunk must be restored from the remote index"
+        );
+        assert!(merged.path_index.contains_key(Path::new("blob-b")));
+        assert!(
+            !merged.retired_blobs.contains(Path::new("blob-b")),
+            "a blob the peer still needs must be un-retired"
+        );
+        assert!(!merged.paths_to_delete.contains(Path::new("blob-b")));
+        assert!(
+            !merged.paths_to_repack.contains(Path::new("blob-b")),
+            "a fully restored blob has nothing to repack"
+        );
+
+        let restored = merged.get_block_location_ref(&chunk).unwrap();
+        assert_eq!(restored.blob_path(), &PathBuf::from("blob-b"));
+
+        // A follow-up merge must not retire it again.
+        let again = merge_blob_index(&merged, &remote_blob);
+        assert!(again.has_chunk(&chunk));
+        assert!(!again.retired_blobs.contains(Path::new("blob-b")));
+    }
+
+    #[test]
+    fn reconcile_peer_live_blobs_does_not_resurrect_remotely_retired_blob() {
+        // Both sides retired blob-b, but the plain index still references
+        // the chunk (a tombstone race). The retirement wins: the chunk
+        // must not come back.
+        let plain = plain_with(vec![file_ref("c", &["stale.txt"])], 100, 200);
+        let chunk = h("c");
+
+        let mut local_blob = BlobIndex::new();
+        local_blob.retired_blobs.insert(PathBuf::from("blob-b"));
+
+        let mut remote_blob = BlobIndex::new();
+        remote_blob.retired_blobs.insert(PathBuf::from("blob-b"));
+
+        let mut merged = merge_blob_index(&local_blob, &remote_blob);
+        reconcile_peer_live_blobs(&plain, &mut merged, &local_blob, &remote_blob);
+
+        assert!(
+            !merged.has_chunk(&chunk),
+            "a remotely retired blob must not be resurrected"
+        );
+        assert!(merged.retired_blobs.contains(Path::new("blob-b")));
     }
 
     fn basenames(index: &PlainIndex) -> HashSet<String> {
