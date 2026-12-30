@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::block::DEFAULT_CHUNK_SIZE;
 use crate::compression::{compress, decompress};
 use crate::error::BluError;
 use crate::format::datetime_format;
@@ -67,45 +66,22 @@ pub struct PlainIndex {
 impl PlainIndex {
     /// Create a new PlainIndex given a directory path.
     pub fn new<P: AsRef<Path>>(dir: P) -> Result<Self, BluError> {
-        Self::new_custom_chunk_size(dir, DEFAULT_CHUNK_SIZE)
-    }
-
-    /// Create a new PlainIndex given a directory path and custom (non-default)
-    /// chunk size.
-    pub fn new_custom_chunk_size<P: AsRef<Path>>(
-        dir: P,
-        chunk_size: usize,
-    ) -> Result<Self, BluError> {
         let mut idx = Self::new_empty();
-        idx.add(dir, Some(chunk_size))?;
+        idx.add(dir)?;
         Ok(idx)
     }
 
-    /// Add entries to the PlainIndex given a file/dir path and chunk size.
-    pub fn add<P: AsRef<Path>>(
-        &mut self,
-        path: P,
-        chunk_size: Option<usize>,
-    ) -> Result<(), BluError> {
-        self.add_with_reporter(path, chunk_size, &mut ())
+    /// Add entries to the PlainIndex given a file or directory path.
+    pub fn add<P: AsRef<Path>>(&mut self, path: P) -> Result<(), BluError> {
+        self.add_with_reporter(path, &mut ())
     }
 
     /// Like [`Self::add`], but reports per-file and per-byte hashing progress.
-    pub fn add_with_reporter<P, R>(
-        &mut self,
-        path: P,
-        chunk_size: Option<usize>,
-        reporter: &mut R,
-    ) -> Result<(), BluError>
+    pub fn add_with_reporter<P, R>(&mut self, path: P, reporter: &mut R) -> Result<(), BluError>
     where
         P: AsRef<Path>,
         R: IndexReporter,
     {
-        let chunk_size = match chunk_size {
-            Some(cs) => cs,
-            None => DEFAULT_CHUNK_SIZE,
-        };
-
         // filter all '.blu' files + dirs
         if path.as_ref().starts_with(".blu/") || path.as_ref().starts_with("./.blu/") {
             return Err(BluError::Internal("cannot add .blu files or dirs".into()));
@@ -114,11 +90,11 @@ impl PlainIndex {
         match path.as_ref() {
             p if p.is_file() => {
                 // Explicit single-file paths override .bluignore (git-style).
-                self.hash_and_add_file(p, chunk_size, reporter)?;
+                self.hash_and_add_file(p, reporter)?;
             }
             p if p.is_dir() => {
                 for entry in walk_files(p) {
-                    self.hash_and_add_file(&entry, chunk_size, reporter)?;
+                    self.hash_and_add_file(&entry, reporter)?;
                 }
             }
             p => {
@@ -132,12 +108,7 @@ impl PlainIndex {
 
     /// Lower-level internal method to hash a file and add to the file and
     /// block indexes.
-    fn hash_and_add_file<P, R>(
-        &mut self,
-        path: P,
-        chunk_size: usize,
-        reporter: &mut R,
-    ) -> Result<(), BluError>
+    fn hash_and_add_file<P, R>(&mut self, path: P, reporter: &mut R) -> Result<(), BluError>
     where
         P: AsRef<Path>,
         R: IndexReporter,
@@ -149,8 +120,9 @@ impl PlainIndex {
         // chunking, full file hashing
         let mut chunkmetas: Vec<ChunkMeta> = vec![];
         let mut hasher = StreamingHash::new();
-        let chunker = Chunkerator::new(path_ref, chunk_size)?;
+        let chunker = Chunkerator::new(path_ref)?;
         for chunk in chunker {
+            let chunk = chunk?;
             let n = chunk.len() as u64;
             chunkmetas.push(ChunkMeta::new(&chunk));
             hasher.update(&chunk);
@@ -353,9 +325,8 @@ impl PlainIndex {
     pub fn update<P: AsRef<Path>>(
         &mut self,
         base_dir: P,
-        chunk_size: usize,
     ) -> Result<(Vec<FileRef>, Vec<BlockRef>), BluError> {
-        let new_index = Self::new_custom_chunk_size(base_dir, chunk_size)?;
+        let new_index = Self::new(base_dir)?;
 
         let mut to_delete: HashSet<Hash> = HashSet::new();
         let mut new_paths: HashMap<Hash, HashSet<PathBuf>> = HashMap::new();
@@ -481,15 +452,9 @@ mod test {
     // 'a' * 4095 + '\n'
     const HASH_A_4095_NEWLINE: &str =
         "1e2096327aafb1bea0248a1c5f68b02750f868fcf92e3b2255931f3de99703188354";
-    // 'b' * 4095 + '\n'
-    const HASH_B_4095_NEWLINE: &str =
-        "1e206106a79494135bbf061a6e13606ae548d8d4bf62b315e115ddb3f3fac5f97f88";
     // 'c' * 4095 + '\n'
     const HASH_C_4095_NEWLINE: &str =
         "1e20749ec9c777ebae8b48e8ee2ecc795d0804cecbbcf97ecd8197841946e7a55eba";
-    // 'd' * 4095 + '\n'
-    const HASH_D_4095_NEWLINE: &str =
-        "1e208bf6ac4335cff17909161e20b6762031de37802d8e0e6f380b87e2b001ad9f7d";
     // 'e' * 4095 + '\n'
     const HASH_E_4095_NEWLINE: &str =
         "1e20ec93d493371333954f3d7b220db0f657e409a692b33e7f2a140dcdc7e4e526dc";
@@ -516,69 +481,24 @@ mod test {
     // - ensures that added filerefs and blockrefs are added to index
     #[test]
     fn update_index() {
-        let chunk_size = 4096;
-        let mut index = PlainIndex::new_custom_chunk_size(TEST_BLOCKS_DIR_T5, chunk_size).unwrap();
+        let mut index = PlainIndex::new(TEST_BLOCKS_DIR_T5).unwrap();
 
+        // Every t5 fixture is smaller than `MIN_CHUNK_SIZE`, so each file is
+        // exactly one chunk and the chunk hash equals the file hash.
         let before_filerefs = HashMap::from([
-            (
-                // file_f
-                Hash::from(HASH_F_4095_NEWLINE),
-                FileRef {
-                    chunkmetas: vec![ChunkMeta {
-                        hash: Hash::from(HASH_F_4095_NEWLINE),
-                        size: 4096,
-                    }],
-                    paths: HashSet::from(["test/blocks/t5/file_f.txt".into()]),
-                },
-            ),
-            (
-                // file5
-                Hash::from(HASH_A_1023_NEWLINE),
-                FileRef {
-                    chunkmetas: vec![ChunkMeta {
-                        // file5
-                        hash: Hash::from(HASH_A_1023_NEWLINE),
-                        size: 1024,
-                    }],
-                    paths: HashSet::from(["test/blocks/t5/file5.txt".into()]),
-                },
-            ),
             (
                 // file1
                 Hash::from(HASH_FILE1_ABCD4096_16384),
                 FileRef {
-                    chunkmetas: vec![
-                        ChunkMeta {
-                            hash: Hash::from(HASH_A_4095_NEWLINE),
-                            size: 4096,
-                        },
-                        ChunkMeta {
-                            hash: Hash::from(HASH_B_4095_NEWLINE),
-                            size: 4096,
-                        },
-                        ChunkMeta {
-                            hash: Hash::from(HASH_C_4095_NEWLINE),
-                            size: 4096,
-                        },
-                        ChunkMeta {
-                            hash: Hash::from(HASH_D_4095_NEWLINE),
-                            size: 4096,
-                        },
-                    ],
+                    chunkmetas: vec![ChunkMeta {
+                        hash: Hash::from(HASH_FILE1_ABCD4096_16384),
+                        size: 16384,
+                    }],
                     paths: HashSet::from(["test/blocks/t5/file1.txt".into()]),
                 },
             ),
             (
-                Hash::from(HASH_C_4095_NEWLINE),
-                FileRef {
-                    chunkmetas: vec![ChunkMeta {
-                        hash: Hash::from(HASH_C_4095_NEWLINE),
-                        size: 4096,
-                    }],
-                    paths: HashSet::from(["test/blocks/t5/file4.txt".into()]),
-                },
-            ),
-            (
+                // file2 + file3
                 Hash::from(HASH_A_4095_NEWLINE),
                 FileRef {
                     chunkmetas: vec![ChunkMeta {
@@ -591,15 +511,74 @@ mod test {
                     ]),
                 },
             ),
+            (
+                // file4
+                Hash::from(HASH_C_4095_NEWLINE),
+                FileRef {
+                    chunkmetas: vec![ChunkMeta {
+                        hash: Hash::from(HASH_C_4095_NEWLINE),
+                        size: 4096,
+                    }],
+                    paths: HashSet::from(["test/blocks/t5/file4.txt".into()]),
+                },
+            ),
+            (
+                // file5
+                Hash::from(HASH_A_1023_NEWLINE),
+                FileRef {
+                    chunkmetas: vec![ChunkMeta {
+                        hash: Hash::from(HASH_A_1023_NEWLINE),
+                        size: 1024,
+                    }],
+                    paths: HashSet::from(["test/blocks/t5/file5.txt".into()]),
+                },
+            ),
+            (
+                // file_f
+                Hash::from(HASH_F_4095_NEWLINE),
+                FileRef {
+                    chunkmetas: vec![ChunkMeta {
+                        hash: Hash::from(HASH_F_4095_NEWLINE),
+                        size: 4096,
+                    }],
+                    paths: HashSet::from(["test/blocks/t5/file_f.txt".into()]),
+                },
+            ),
         ]);
 
         let before_blockrefs = HashMap::from([
             (
-                Hash::from(HASH_F_4095_NEWLINE),
+                Hash::from(HASH_FILE1_ABCD4096_16384),
                 BlockRef {
                     references: HashMap::from([(
-                        // file_f
-                        Hash::from(HASH_F_4095_NEWLINE),
+                        // file1
+                        Hash::from(HASH_FILE1_ABCD4096_16384),
+                        Position {
+                            offset: 0,
+                            size: 16384,
+                        },
+                    )]),
+                },
+            ),
+            (
+                Hash::from(HASH_A_4095_NEWLINE),
+                BlockRef {
+                    references: HashMap::from([(
+                        // file2 + file3
+                        Hash::from(HASH_A_4095_NEWLINE),
+                        Position {
+                            offset: 0,
+                            size: 4096,
+                        },
+                    )]),
+                },
+            ),
+            (
+                Hash::from(HASH_C_4095_NEWLINE),
+                BlockRef {
+                    references: HashMap::from([(
+                        // file4
+                        Hash::from(HASH_C_4095_NEWLINE),
                         Position {
                             offset: 0,
                             size: 4096,
@@ -622,75 +601,16 @@ mod test {
                 },
             ),
             (
-                Hash::from(HASH_B_4095_NEWLINE),
+                Hash::from(HASH_F_4095_NEWLINE),
                 BlockRef {
                     references: HashMap::from([(
-                        // file1
-                        Hash::from(HASH_FILE1_ABCD4096_16384),
+                        // file_f
+                        Hash::from(HASH_F_4095_NEWLINE),
                         Position {
-                            offset: 4096,
+                            offset: 0,
                             size: 4096,
                         },
                     )]),
-                },
-            ),
-            (
-                Hash::from(HASH_A_4095_NEWLINE),
-                BlockRef {
-                    references: HashMap::from([
-                        (
-                            // file 1
-                            Hash::from(HASH_FILE1_ABCD4096_16384),
-                            Position {
-                                offset: 0,
-                                size: 4096,
-                            },
-                        ),
-                        (
-                            // file 2 + file 3
-                            Hash::from(HASH_A_4095_NEWLINE),
-                            Position {
-                                offset: 0,
-                                size: 4096,
-                            },
-                        ),
-                    ]),
-                },
-            ),
-            (
-                Hash::from(HASH_D_4095_NEWLINE),
-                BlockRef {
-                    references: HashMap::from([(
-                        Hash::from(HASH_FILE1_ABCD4096_16384),
-                        Position {
-                            // file1
-                            offset: 12288,
-                            size: 4096,
-                        },
-                    )]),
-                },
-            ),
-            (
-                Hash::from(HASH_C_4095_NEWLINE),
-                BlockRef {
-                    references: HashMap::from([
-                        (
-                            // file 1
-                            Hash::from(HASH_FILE1_ABCD4096_16384),
-                            Position {
-                                offset: 8192,
-                                size: 4096,
-                            },
-                        ),
-                        (
-                            // file 4
-                            Hash::from(HASH_C_4095_NEWLINE),
-                            Position {
-                                offset: 0,
-                                size: 4096,
-                            },
-                        ),
-                    ]),
                 },
             ),
         ]);
@@ -730,24 +650,10 @@ mod test {
             (
                 Hash::from(HASH_FILE1_ABCD4096_16384),
                 FileRef {
-                    chunkmetas: vec![
-                        ChunkMeta {
-                            hash: Hash::from(HASH_A_4095_NEWLINE),
-                            size: 4096,
-                        },
-                        ChunkMeta {
-                            hash: Hash::from(HASH_B_4095_NEWLINE),
-                            size: 4096,
-                        },
-                        ChunkMeta {
-                            hash: Hash::from(HASH_C_4095_NEWLINE),
-                            size: 4096,
-                        },
-                        ChunkMeta {
-                            hash: Hash::from(HASH_D_4095_NEWLINE),
-                            size: 4096,
-                        },
-                    ],
+                    chunkmetas: vec![ChunkMeta {
+                        hash: Hash::from(HASH_FILE1_ABCD4096_16384),
+                        size: 16384,
+                    }],
                     paths: HashSet::from(["test/blocks/t5/file1.txt".into()]),
                 },
             ),
@@ -789,14 +695,14 @@ mod test {
                 },
             ),
             (
-                Hash::from(HASH_B_4095_NEWLINE),
+                Hash::from(HASH_FILE1_ABCD4096_16384),
                 BlockRef {
                     references: HashMap::from([(
                         // file1
                         Hash::from(HASH_FILE1_ABCD4096_16384),
                         Position {
-                            offset: 4096,
-                            size: 4096,
+                            offset: 0,
+                            size: 16384,
                         },
                     )]),
                 },
@@ -804,47 +710,11 @@ mod test {
             (
                 Hash::from(HASH_A_4095_NEWLINE),
                 BlockRef {
-                    references: HashMap::from([
-                        (
-                            // file1
-                            Hash::from(HASH_FILE1_ABCD4096_16384),
-                            Position {
-                                offset: 0,
-                                size: 4096,
-                            },
-                        ),
-                        (
-                            // file2
-                            Hash::from(HASH_A_4095_NEWLINE),
-                            Position {
-                                offset: 0,
-                                size: 4096,
-                            },
-                        ),
-                    ]),
-                },
-            ),
-            (
-                Hash::from(HASH_D_4095_NEWLINE),
-                BlockRef {
                     references: HashMap::from([(
-                        // file1
-                        Hash::from(HASH_FILE1_ABCD4096_16384),
+                        // file2
+                        Hash::from(HASH_A_4095_NEWLINE),
                         Position {
-                            offset: 12288,
-                            size: 4096,
-                        },
-                    )]),
-                },
-            ),
-            (
-                Hash::from(HASH_C_4095_NEWLINE),
-                BlockRef {
-                    references: HashMap::from([(
-                        // file1
-                        Hash::from(HASH_FILE1_ABCD4096_16384),
-                        Position {
-                            offset: 8192,
+                            offset: 0,
                             size: 4096,
                         },
                     )]),
@@ -865,7 +735,7 @@ mod test {
             ),
         ]);
 
-        let (mut filerefs, blockrefs) = index.update(TEST_BLOCKS_DIR_T5, chunk_size).unwrap();
+        let (mut filerefs, blockrefs) = index.update(TEST_BLOCKS_DIR_T5).unwrap();
         // rename file6.txt back to file5.txt
         std::fs::rename(dir_path.join("file6.txt"), dir_path.join("file5.txt")).unwrap();
         // restore file4.txt
@@ -897,22 +767,52 @@ mod test {
                 paths: HashSet::from(["test/blocks/t5/file_f.txt".into()]),
             },
         ]);
-        let deleted_blockrefs: Vec<BlockRef> = Vec::from([BlockRef {
-            references: HashMap::from([(
-                Hash::from(HASH_F_4095_NEWLINE),
-                Position {
-                    offset: 0,
-                    size: 4096,
-                },
-            )]),
-        }]);
+        let deleted_blockrefs: Vec<BlockRef> = Vec::from([
+            BlockRef {
+                references: HashMap::from([(
+                    Hash::from(HASH_C_4095_NEWLINE),
+                    Position {
+                        offset: 0,
+                        size: 4096,
+                    },
+                )]),
+            },
+            BlockRef {
+                references: HashMap::from([(
+                    Hash::from(HASH_F_4095_NEWLINE),
+                    Position {
+                        offset: 0,
+                        size: 4096,
+                    },
+                )]),
+            },
+        ]);
 
         // sort for the comparison below
         filerefs.sort_unstable();
         deleted_filerefs.sort_unstable();
 
         assert_eq!(deleted_filerefs, filerefs);
-        assert_eq!(deleted_blockrefs, blockrefs);
+        assert_eq!(
+            blockref_contents(&deleted_blockrefs),
+            blockref_contents(&blockrefs)
+        );
+    }
+
+    /// Flatten block refs into a sorted, order-independent form for
+    /// comparison (each block ref maps a file hash to a position).
+    fn blockref_contents(blockrefs: &[BlockRef]) -> Vec<(String, u64, u64)> {
+        let mut contents: Vec<(String, u64, u64)> = blockrefs
+            .iter()
+            .flat_map(|blockref| {
+                blockref
+                    .references
+                    .iter()
+                    .map(|(hash, pos)| (hash.to_string(), pos.offset as u64, pos.size as u64))
+            })
+            .collect();
+        contents.sort_unstable();
+        contents
     }
 
     // TODO: this is tested above, so can probably remove this test and reserve
@@ -920,8 +820,7 @@ mod test {
     const TEST_BLOCKS_DIR_T6: &str = "test/blocks/t6/";
     #[test]
     fn update_index_paths() {
-        let chunk_size = 4096;
-        let mut index = PlainIndex::new_custom_chunk_size(TEST_BLOCKS_DIR_T6, chunk_size).unwrap();
+        let mut index = PlainIndex::new(TEST_BLOCKS_DIR_T6).unwrap();
 
         let before_filerefs = HashMap::from([(
             Hash::from(HASH_HELLO),
@@ -977,7 +876,7 @@ mod test {
         // rename to test
         std::fs::rename(&old_filename, &new_filename).unwrap();
         // run the update
-        let (filerefs, blockrefs) = index.update(TEST_BLOCKS_DIR_T6, chunk_size).unwrap();
+        let (filerefs, blockrefs) = index.update(TEST_BLOCKS_DIR_T6).unwrap();
         // move it back
         std::fs::rename(&new_filename, &old_filename).unwrap();
 
@@ -1014,7 +913,7 @@ mod test {
         let mut index = PlainIndex::new_empty();
         let mut reporter = CollectingReporter::default();
         index
-            .add_with_reporter(TEST_BLOCKS_DIR_T6, Some(4096), &mut reporter)
+            .add_with_reporter(TEST_BLOCKS_DIR_T6, &mut reporter)
             .unwrap();
 
         assert_eq!(reporter.starts.len(), 1);

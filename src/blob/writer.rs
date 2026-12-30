@@ -9,7 +9,6 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use super::{BlobBufferEvent, DEFAULT_SEGMENT_SIZE};
-use crate::block::DEFAULT_CHUNK_SIZE;
 use crate::catalog::{BlobBlockLocation, BlobIndex};
 use crate::compression::compress_with_progress;
 use crate::dek_provider::{encrypt_envelope_segmented, DekProvider};
@@ -18,9 +17,8 @@ use crate::hash::{self, Hash};
 use crate::io::Position;
 use crate::storage::{self, BackendKind};
 
-// Default chunk size (4096 * 128) * 128 will fit into a blob file by default
-// ... around 64 MiB
-const DEFAULT_BLOB_CAPACITY_BYTES: usize = DEFAULT_CHUNK_SIZE << 7;
+/// Bytes of chunk plaintext buffered before a blob is sealed and uploaded.
+const DEFAULT_BLOB_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Outcome of one background blob put (joined from the inflight set).
 struct UploadOutcome {

@@ -414,13 +414,13 @@ mod tests {
         fs::write(&present, b"hello").unwrap();
 
         let mut index = PlainIndex::new_empty();
-        index.add(&present, None).unwrap();
+        index.add(&present).unwrap();
 
         // Add a catalog-only path by cloning a fileref and swapping paths.
         // Easier: index a file then delete it from disk.
         let gone = tmp.path().join("gone.txt");
         fs::write(&gone, b"bye").unwrap();
-        index.add(&gone, None).unwrap();
+        index.add(&gone).unwrap();
         fs::remove_file(&gone).unwrap();
 
         let summary = checkout_summary(&index);

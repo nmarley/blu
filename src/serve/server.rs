@@ -28,7 +28,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::blob::{BlobBuffer, EncBlobReader};
-use crate::block::{ChunkMeta, FileRef, DEFAULT_CHUNK_SIZE};
+use crate::block::{ChunkMeta, Chunkerator, FileRef};
 use crate::catalog::store::RedbStore;
 use crate::catalog::sync;
 use crate::catalog::BlobIndex;
@@ -1161,27 +1161,36 @@ async fn spool_body_to_temp(body: Body) -> Result<PathBuf, BluError> {
     Ok(path)
 }
 
-/// Read exactly `buf.len()` bytes from `file`, or until EOF returns
-/// fewer. Returns the number of bytes filled (0 means EOF).
-async fn read_exact_or_eof(file: &mut tokio::fs::File, buf: &mut [u8]) -> Result<usize, BluError> {
-    use tokio::io::AsyncReadExt;
-    let mut filled = 0;
-    while filled < buf.len() {
-        let n = file.read(&mut buf[filled..]).await?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
+/// Hash one chunk and queue it for packing when no blob already holds it.
+///
+/// Split out of [`put_object_inner_from_file`] so the receive loop can turn
+/// both a checkpoint error and an index or backend error into one failure
+/// path that still drains the chunk channel.
+async fn ingest_object_chunk(
+    state: &ServeState,
+    blob_buf: &mut BlobBuffer,
+    req_blob_index: &mut BlobIndex,
+    hasher: &mut StreamingHash,
+    chunkmetas: &mut Vec<ChunkMeta>,
+    chunk: &[u8],
+) -> Result<(), BluError> {
+    hasher.update(chunk);
+    let cm = ChunkMeta::new(chunk);
+    let needs_blob = state.redb.get_blob_location(&cm.hash)?.is_none();
+    chunkmetas.push(cm);
+    if needs_blob {
+        blob_buf.add_chunk(chunk, req_blob_index).await?;
     }
-    Ok(filled)
+    Ok(())
 }
 
 /// File-based PutObject pipeline: chunk, dedup, pack, encrypt, upload,
 /// and commit a new object from a file on disk instead of an
-/// in-memory `&[u8]`. Reads the file in exact
-/// [`DEFAULT_CHUNK_SIZE`] chunks, hashes the whole file incrementally
-/// via [`StreamingHash` and processes each chunk through the dedup /
-/// BlobBuffer pipeline.
+/// in-memory `&[u8]`. Chunk boundaries come from [`Chunkerator`], the
+/// same FastCDC profile as every other write path, so a PUT and a
+/// `blu backup` of the same bytes produce identical chunks. Hashing and
+/// disk reads run on a blocking worker while this task consumes chunks
+/// from a small bounded channel, keeping peak memory to a few chunks.
 ///
 /// The caller must already hold `ServeState::write_mutex`.
 async fn put_object_inner_from_file(
@@ -1189,36 +1198,67 @@ async fn put_object_inner_from_file(
     key: &str,
     file: &std::path::Path,
 ) -> Result<Hash, BluError> {
-    let chunk_size = DEFAULT_CHUNK_SIZE;
-    let mut f = tokio::fs::File::open(file).await?;
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, BluError>>(4);
+    let chunk_path = file.to_path_buf();
+    let chunk_task = tokio::task::spawn_blocking(move || {
+        let chunker = match Chunkerator::new(&chunk_path) {
+            Ok(chunker) => chunker,
+            Err(e) => {
+                let _ = chunk_tx.blocking_send(Err(e));
+                return;
+            }
+        };
+        for chunk in chunker {
+            if chunk_tx.blocking_send(chunk).is_err() {
+                // Consumer stopped (error or early return): stop reading.
+                break;
+            }
+        }
+    });
+
     let mut hasher = StreamingHash::new();
     let mut chunkmetas: Vec<ChunkMeta> = Vec::new();
-    let mut new_blob_locations: Vec<(Hash, crate::catalog::BlobBlockLocation)> = Vec::new();
     let mut blob_buf = BlobBuffer::new(&state.backend, state.keys.clone());
     let mut req_blob_index = BlobIndex::new();
 
-    let mut chunk_buf = vec![0u8; chunk_size];
-    loop {
-        let n = read_exact_or_eof(&mut f, &mut chunk_buf).await?;
-        if n == 0 {
+    let mut failure: Option<BluError> = None;
+    while let Some(item) = chunk_rx.recv().await {
+        let outcome = match item {
+            Ok(chunk) => {
+                ingest_object_chunk(
+                    state,
+                    &mut blob_buf,
+                    &mut req_blob_index,
+                    &mut hasher,
+                    &mut chunkmetas,
+                    &chunk,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = outcome {
+            failure = Some(e);
             break;
         }
-        let chunk = &chunk_buf[..n];
-        hasher.update(chunk);
-        let cm = ChunkMeta::new(chunk);
-        chunkmetas.push(cm);
-
-        let chunk_hash = &chunkmetas.last().unwrap().hash;
-        if state.redb.get_blob_location(chunk_hash)?.is_none() {
-            blob_buf.add_chunk(chunk, &mut req_blob_index).await?;
-        }
     }
+    // Dropping the receiver unblocks the chunker if it is mid-send.
+    drop(chunk_rx);
+    chunk_task
+        .await
+        .map_err(|e| BluError::Internal(format!("chunk reader task failed: {e}")))?;
+    if let Some(e) = failure {
+        return Err(e);
+    }
+
     blob_buf.finalize(&mut req_blob_index).await?;
 
     let file_hash = hasher.finalize();
     let mut fileref = FileRef::new(chunkmetas.clone());
     fileref.paths.insert(std::path::PathBuf::from(key));
 
+    let mut new_blob_locations: Vec<(Hash, crate::catalog::BlobBlockLocation)> =
+        Vec::with_capacity(req_blob_index.map.len());
     for (chunk_hash, location) in &req_blob_index.map {
         new_blob_locations.push((chunk_hash.clone(), location.clone()));
     }
@@ -4116,6 +4156,15 @@ mod test {
         assert!(xml.contains("NoSuchUpload"), "got: {xml}");
     }
 
+    /// Deterministic pseudo-random bytes for chunking fixtures.
+    fn deterministic_bytes(len: usize) -> Vec<u8> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"blu serve fastcdc fixture");
+        let mut out = vec![0u8; len];
+        hasher.finalize_xof().fill(&mut out);
+        out
+    }
+
     /// Build a `ServeState` backed by an empty redb and a fresh local
     /// backend. The tempdir is leaked so the redb file and backend
     /// files survive for the test's lifetime. Returns the state and
@@ -4736,11 +4785,12 @@ mod test {
     #[tokio::test]
     async fn streaming_get_multi_chunk_file() {
         let state = empty_state();
+        let redb = state.redb.clone();
         let app = test_router(state);
 
-        // Create a file with content spanning multiple chunks
-        // (> DEFAULT_CHUNK_SIZE = 512 KiB).
-        let file_data: Vec<u8> = (0..600_000).map(|i| (i % 251) as u8).collect();
+        // A 6 MiB deterministic fixture spans several FastCDC chunks while
+        // staying well under one blob's 64 MiB capacity.
+        let file_data = deterministic_bytes(6 * 1024 * 1024);
         let response = app
             .clone()
             .oneshot(
@@ -4768,6 +4818,12 @@ mod test {
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_bytes(response.into_body()).await;
         assert_eq!(body, file_data, "streaming GET must round-trip correctly");
+
+        // Sanity check the premise: the fixture really did span chunks.
+        assert!(
+            redb.block_count().unwrap() > 1,
+            "fixture must chunk into more than one chunk"
+        );
     }
 
     /// Stage 4: Multipart upload with parts spooled to temp files

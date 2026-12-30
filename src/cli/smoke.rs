@@ -16,7 +16,7 @@ use age::Identity;
 use tempfile::tempdir;
 
 use crate::blob::{BlobBuffer, EncBlobReader};
-use crate::block::PlainIndex;
+use crate::block::{chunk_bytes, PlainIndex, MIN_CHUNK_SIZE};
 use crate::catalog::BlobIndex;
 use crate::cli::doctor::{diagnose, CheckStatus};
 use crate::cli::{init_vault, open_vault, InitVaultParams, OpenVaultParams};
@@ -26,6 +26,16 @@ use crate::hash::Hash;
 use crate::keys::kek::KekStore;
 use crate::keys::mnemonic;
 use crate::storage::BackendKind;
+
+/// Deterministic pseudo-random bytes for chunking fixtures.
+fn deterministic_bytes(len: usize) -> Vec<u8> {
+    use blake3::Hasher;
+    let mut hasher = Hasher::new();
+    hasher.update(b"blu smoke fastcdc fixture");
+    let mut out = vec![0u8; len];
+    hasher.finalize_xof().fill(&mut out);
+    out
+}
 
 fn test_pq_recipient() -> String {
     let m = mnemonic::parse_mnemonic(mnemonic::TEST_MNEMONIC).unwrap();
@@ -79,7 +89,7 @@ async fn backup_tree(
 ) -> (PlainIndex, BlobIndex) {
     let mut plain = cfg.load_plain_index_or_default(keys);
     for p in paths {
-        plain.add(p, None).unwrap();
+        plain.add(p).unwrap();
     }
     cfg.write_plain_index(&plain, keys).unwrap();
 
@@ -753,9 +763,13 @@ async fn concurrent_peer_keeps_chunk_in_locally_dead_blob() {
 
     let (cfg_a, keys_a) = setup_primary_vault(&vault_a, &backend_dir).await;
 
-    // Device A publishes a file of exactly one 512 KiB chunk, which lands
-    // in blob B1.
-    let shared_chunk: Vec<u8> = (0..524_288).map(|i| (i % 251) as u8).collect();
+    // Device A publishes a file that is exactly one FastCDC chunk, which
+    // lands in blob B1. Taking the first chunk of a deterministic buffer
+    // makes the shared bytes an exact chunk of both files: chunking only
+    // looks backwards, so D's first chunk cannot differ from A's only chunk.
+    let fixture = deterministic_bytes(4 * 1024 * 1024);
+    let shared_chunk = chunk_bytes(&fixture).into_iter().next().unwrap();
+    assert!(shared_chunk.len() >= MIN_CHUNK_SIZE);
     let a_file = vault_a.join("a.bin");
     fs::write(&a_file, &shared_chunk).unwrap();
     backup_tree_and_push(&cfg_a, &keys_a, std::slice::from_ref(&a_file)).await;

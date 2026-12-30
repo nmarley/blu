@@ -1205,7 +1205,7 @@ mod tests {
         let file_path = tmp.path().join("only.txt");
         fs::write(&file_path, b"hello doctor").unwrap();
         let mut plain = PlainIndex::new_empty();
-        plain.add(&file_path, None).unwrap();
+        plain.add(&file_path).unwrap();
 
         // Drop all blocks to force a dangling chunkmeta reference.
         plain.blocks.clear();
@@ -1228,7 +1228,7 @@ mod tests {
         let file_path = tmp.path().join("plain-only.txt");
         fs::write(&file_path, b"catalog without ciphertext").unwrap();
         let mut plain = PlainIndex::new_empty();
-        plain.add(&file_path, None).unwrap();
+        plain.add(&file_path).unwrap();
         cfg.write_plain_index(&plain, &keys).unwrap();
         // No blob index / encrypt: coverage incomplete.
 

@@ -1373,7 +1373,7 @@ pub(crate) mod test {
         let mut plain = PlainIndex::new_empty();
         let f = vault.join("only-local.txt");
         fs::write(&f, b"local").unwrap();
-        plain.add(&f, None).unwrap();
+        plain.add(&f).unwrap();
         cfg.write_plain_index(&plain, &keys).unwrap();
 
         assert_eq!(
@@ -1400,7 +1400,7 @@ pub(crate) mod test {
         let mut plain_a = PlainIndex::new_empty();
         let a_file = vault_a.join("a.txt");
         fs::write(&a_file, b"from a").unwrap();
-        plain_a.add(&a_file, None).unwrap();
+        plain_a.add(&a_file).unwrap();
         cfg_a.write_plain_index(&plain_a, &keys).unwrap();
         cfg_a.push_indexes(&backend).await.unwrap();
 
@@ -1413,7 +1413,7 @@ pub(crate) mod test {
         // A publishes another file; B does not pull.
         let a2 = vault_a.join("a2.txt");
         fs::write(&a2, b"from a again").unwrap();
-        plain_a.add(&a2, None).unwrap();
+        plain_a.add(&a2).unwrap();
         cfg_a.write_plain_index(&plain_a, &keys).unwrap();
         cfg_a.push_indexes(&backend).await.unwrap();
 
@@ -1572,7 +1572,7 @@ pub(crate) mod test {
         let mut plain_a = cfg_a.load_plain_index_or_default(&keys);
         let a_file = vault_a.join("a.txt");
         fs::write(&a_file, b"from a").unwrap();
-        plain_a.add(&a_file, None).unwrap();
+        plain_a.add(&a_file).unwrap();
         cfg_a.write_plain_index(&plain_a, &keys).unwrap();
         cfg_a.push_indexes(&backend).await.unwrap();
         let advanced_plain =
@@ -1607,7 +1607,7 @@ pub(crate) mod test {
         let mut plain = PlainIndex::new_empty();
         let f = vault.join("only-local.txt");
         fs::write(&f, b"local").unwrap();
-        plain.add(&f, None).unwrap();
+        plain.add(&f).unwrap();
         cfg.write_plain_index(&plain, &keys).unwrap();
         let ahead_plain = fs::read(cfg.idxdir().join(&cfg.plain_index_filename)).unwrap();
 
@@ -1743,7 +1743,7 @@ pub(crate) mod test {
         let mut plain_a = PlainIndex::new_empty();
         let a_file = vault_a.join("a.txt");
         fs::write(&a_file, b"from a").unwrap();
-        plain_a.add(&a_file, None).unwrap();
+        plain_a.add(&a_file).unwrap();
         cfg_a.write_plain_index(&plain_a, &keys).unwrap();
         encrypt_uncovered_chunks(&cfg_a, &keys, &plain_a, &backend).await;
         cfg_a.push_indexes(&backend).await.unwrap();
@@ -1753,14 +1753,14 @@ pub(crate) mod test {
         let mut plain_b = cfg_b.load_plain_index(&keys).unwrap();
         let b_file = vault_b.join("b.txt");
         fs::write(&b_file, b"from b").unwrap();
-        plain_b.add(&b_file, None).unwrap();
+        plain_b.add(&b_file).unwrap();
         cfg_b.write_plain_index(&plain_b, &keys).unwrap();
         encrypt_uncovered_chunks(&cfg_b, &keys, &plain_b, &backend).await;
 
         // A advances remote with another file before B pushes.
         let a2 = vault_a.join("a2.txt");
         fs::write(&a2, b"from a again").unwrap();
-        plain_a.add(&a2, None).unwrap();
+        plain_a.add(&a2).unwrap();
         cfg_a.write_plain_index(&plain_a, &keys).unwrap();
         encrypt_uncovered_chunks(&cfg_a, &keys, &plain_a, &backend).await;
         cfg_a.push_indexes(&backend).await.unwrap();

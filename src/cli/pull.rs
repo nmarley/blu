@@ -91,11 +91,11 @@ mod tests {
         fs::write(&present, b"hello").unwrap();
 
         let mut index = PlainIndex::new_empty();
-        index.add(&present, None).unwrap();
+        index.add(&present).unwrap();
 
         let gone = tmp.path().join("gone.txt");
         fs::write(&gone, b"bye").unwrap();
-        index.add(&gone, None).unwrap();
+        index.add(&gone).unwrap();
         fs::remove_file(&gone).unwrap();
 
         let (missing, missing_bytes) = count_missing_checkout(&index);

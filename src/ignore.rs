@@ -157,7 +157,7 @@ mod tests {
         write_file(&root.join("noise.log"), "noise");
 
         let mut index = PlainIndex::new_empty();
-        index.add(root, None).unwrap();
+        index.add(root).unwrap();
 
         let paths: std::collections::HashSet<_> = index
             .files
@@ -181,7 +181,7 @@ mod tests {
         write_file(&root.join("noise.log"), "noise");
 
         let mut index = PlainIndex::new_empty();
-        index.add(root.join("noise.log"), None).unwrap();
+        index.add(root.join("noise.log")).unwrap();
 
         let paths: std::collections::HashSet<_> = index
             .files

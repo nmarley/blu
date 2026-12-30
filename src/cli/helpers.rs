@@ -455,7 +455,7 @@ mod test {
         let f = basedir.join("only-plain.txt");
         std::fs::write(&f, b"catalog without ciphertext").unwrap();
         let mut plain = PlainIndex::new_empty();
-        plain.add(&f, None).unwrap();
+        plain.add(&f).unwrap();
         cfg.write_plain_index(&plain, &keys).unwrap();
         // Deliberately no blob index / no encrypt.
 
@@ -490,7 +490,7 @@ mod test {
         let f = basedir.join("complete.txt");
         std::fs::write(&f, b"indexed and encrypted").unwrap();
         let mut plain = PlainIndex::new_empty();
-        plain.add(&f, None).unwrap();
+        plain.add(&f).unwrap();
         cfg.write_plain_index(&plain, &keys).unwrap();
         encrypt_plain_chunks(&cfg, &keys, &plain, &backend).await;
 
